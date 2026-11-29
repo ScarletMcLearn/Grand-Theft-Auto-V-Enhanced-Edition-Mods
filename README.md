@@ -27,4 +27,6 @@ Legacy simulation data and schema-1 ledgers are not migrated or removed. For a r
 
 Fixture tests cover real worker termination during installation copying, before its ledger commit, removal, restoration, recovery copying and backup creation. These tests do not establish actual GTA V runtime compatibility.
 
-Inspection found `Documents\Rockstar Games\GTAV Enhanced` and `AppData\Local\Rockstar Games\GTAV Enhanced`, but no `Profiles` directory or verified Story Mode save files in those locations. The game-save launcher therefore reports that real saves are unavailable; it does not modify saves.
+Latest fixture verification: two repository runs and one synchronized operational run each passed 48 shared-engine, 31 CLI, 15 launcher, six interruption and six synchronization checks (106 total). The 26 staged component files matched local integrity manifests.
+
+Inspection found `Documents\Rockstar Games\GTAV Enhanced` and `AppData\Local\Rockstar Games\GTAV Enhanced`, but no `Profiles` directory or verified Story Mode save files in those locations. Steam was not registered in the inspected current-user registry and no Rockstar directory was found under Saved Games. The game-save launcher therefore reports that real saves are unavailable; it does not modify saves.

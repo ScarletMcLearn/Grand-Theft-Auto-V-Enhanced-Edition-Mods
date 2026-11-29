@@ -226,6 +226,14 @@ function Install-Managed($Manifest,[string]$SourceRoot,[string]$Target,[string]$
             Remove-Item -LiteralPath $journal
         } catch {
             if (-not $committed) {
+                foreach ($p in $created) {
+                    Assert-NoLinks $p
+                    if (Test-Path -LiteralPath $p) {
+                        $relative=[IO.Path]::GetRelativePath($Target,$p)
+                        $entry=@($plan | Where-Object { $_.destination -eq $relative })
+                        if ($entry.Count -ne 1 -or -not (Test-Path -LiteralPath $p -PathType Leaf) -or (Get-Hash $p) -ne $entry[0].hash) { throw "Rollback conflict; preserve journal and inspect: $p" }
+                    }
+                }
                 foreach ($p in $created) { if (Test-Path -LiteralPath $p) { Remove-Item -LiteralPath $p -Force } }
                 $pending=Join-Path $StateRoot 'deployment.pending.json'
                 if (Test-Path -LiteralPath $pending) { Remove-Item -LiteralPath $pending -Force }
