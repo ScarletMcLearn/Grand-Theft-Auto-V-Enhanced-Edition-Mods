@@ -7,7 +7,8 @@ param(
     [string]$BackupPath,
     [int]$BackupChoice=0,
     [switch]$Replace,
-    [switch]$AuthorizeDeployment
+    [switch]$AuthorizeDeployment,
+    [switch]$Interactive
 )
 $ErrorActionPreference='Stop'
 $root=Split-Path -Parent $PSScriptRoot
@@ -56,7 +57,7 @@ function Get-GamePreflight([string]$game='G:\Games\Grand Theft Auto V Enhanced')
     'Deployment authorization: BLOCKED. Rampage runtime compatibility: UNVERIFIED.'
     if ($version -ne '1.0.1013.20' -or $signature -ne 'Valid' -or $conflicts.Count) { throw 'Game preflight found a version, signature or destination conflict.' }
 }
-if ($Action -eq 'Help') { 'Actions: Status Verify Install Enable Disable Backup Restore BackupGameSaves Recover Uninstall Test Help. Use -FixtureRoot only for isolated test data. Real-game deployment is blocked; real save location is unverified.'; return }
+if ($Action -eq 'Help') { 'Actions: Status Verify Install Enable Disable Backup Restore BackupGameSaves Recover Uninstall Test Help. Use -Interactive for authorization prompts, -WhatIf for a preview, and -FixtureRoot only for isolated test data.'; return }
 if ($Action -eq 'Test') { if ($PSCmdlet.ShouldProcess('isolated fixtures','Run shared-engine, integrated, launcher, interruption, synchronization, preflight and routing tests')) { & (Join-Path $PSScriptRoot 'Test-SharedEngine.ps1'); & (Join-Path $PSScriptRoot 'Test-Mods.ps1'); & (Join-Path $PSScriptRoot 'Test-Launchers.ps1'); & (Join-Path $PSScriptRoot 'Test-Interruption.ps1'); & (Join-Path $PSScriptRoot 'Test-Sync.ps1'); & (Join-Path $PSScriptRoot 'Test-Preflight.ps1'); & (Join-Path $PSScriptRoot 'Test-ManagedRoute.ps1') }; return }
 if (!$FixtureRoot) {
     $approval=Join-Path $root 'Manifests\DeploymentApproval.json'; Assert-NoLinks $approval
@@ -78,7 +79,7 @@ if (!$FixtureRoot) {
         'Runtime compatibility: UNVERIFIED. Disabled managed mods do not establish a clean game.'; return
     }
     if ($Action -eq 'Verify') { Verify-Staged; Get-GamePreflight; return }
-    Invoke-ActualGameAction -Action $Action -Profile $Profile -BackupPath $BackupPath -BackupChoice $BackupChoice -Replace:$Replace -AuthorizeDeployment:$AuthorizeDeployment -WhatIf:$WhatIfPreference
+    Invoke-ActualGameAction -Action $Action -Profile $Profile -BackupPath $BackupPath -BackupChoice $BackupChoice -Replace:$Replace -AuthorizeDeployment:$AuthorizeDeployment -Interactive:$Interactive -WhatIf:$WhatIfPreference
     return
 }
 $fixture=[IO.Path]::GetFullPath($FixtureRoot)
@@ -110,7 +111,7 @@ switch ($Action) {
     'Verify' { $null=Test-ComponentManifest $manifest $source; $active=Test-Deployment $manifest $target $state; $backupStatus=Get-ManagedBackupStatus $manifest $target $state; if ($backupStatus.InvalidCount) { throw "Incomplete or invalid backups detected: $($backupStatus.InvalidCount)" }; "Fixture state: $active; verified backups: $($backupStatus.ValidCount)" }
     { $_ -in 'Install','Enable','Disable','Uninstall','Backup','Restore','Recover' } {
         if ($PSCmdlet.ShouldProcess($target,"Run isolated $Action operation")) {
-            Invoke-ManagedRoute $manifest $source $target $state $Action $Profile -BackupPath $BackupPath -BackupChoice $BackupChoice -Replace:$Replace
+            Invoke-ManagedRoute $manifest $source $target $state $Action $Profile -BackupPath $BackupPath -BackupChoice $BackupChoice -Replace:$Replace -Interactive:$Interactive
         }
     }
     'BackupGameSaves' { if ($PSCmdlet.ShouldProcess((Join-Path $fixture 'Save Fixtures'),'Back up isolated fixture saves')) { Backup-FixtureSaves (Join-Path $fixture 'Save Fixtures') $state } }

@@ -18,7 +18,14 @@ $count=0
 function Check([string]$name,[scriptblock]$test) { & $test; $script:count++; "PASS route $name" }
 function Expect([string]$message,[scriptblock]$test) { try { & $test | Out-Null } catch { if ($_.Exception.Message -like "*$message*") { return }; throw }; throw "Expected failure: $message" }
 Check 'direct route cannot select actual target' { Expect 'Security gate' { Invoke-ManagedRoute $m $source 'G:\Games\Grand Theft Auto V Enhanced' $state Enable -WhatIf } }
-Check 'dry run creates no directories or ledger' { Invoke-ManagedRoute $m $source $target $state Enable -WhatIf | Out-Null; if ((Test-Path -LiteralPath (Join-Path $target 'RampageFiles')) -or (Test-Path -LiteralPath (Join-Path $state 'deployment.json'))) { throw 'dry run mutated target' } }
+Check 'dry run lists destinations and creates no directories or ledger' {
+    $preview=@(Invoke-ManagedRoute $m $source $target $state Enable -WhatIf) -join "`n"
+    foreach ($path in @($m.files.destination)+@($m.directories)+@('RampageFiles','RampageFiles\Map Mods')) {
+        if (!$preview.Contains($path)) { throw "Dry run omitted $path" }
+    }
+    if ($preview -notmatch [regex]::Escape($m.files[0].hash)) { throw 'Dry run omitted planned hash.' }
+    if ((Test-Path -LiteralPath (Join-Path $target 'RampageFiles')) -or (Test-Path -LiteralPath (Join-Path $state 'deployment.json'))) { throw 'dry run mutated target' }
+}
 Check 'required directory collision preserved' { Set-Content -LiteralPath (Join-Path $target 'RampageFiles') -Value 'unrelated'; try { Expect 'Required directory collision' { Invoke-ManagedRoute $m $source $target $state Enable } } finally { if ((Get-Content -LiteralPath (Join-Path $target 'RampageFiles')) -ne 'unrelated') { throw 'collision modified' }; Remove-Item -LiteralPath (Join-Path $target 'RampageFiles') } }
 Check 'enable and directory creation' { if ((Invoke-ManagedRoute $m $source $target $state Enable) -ne 'enabled') { throw 'not enabled' }; foreach($d in $m.directories){if (!(Test-Path -LiteralPath (Join-Path $target $d) -PathType Container)) { throw "missing directory: $d" }} }
 Check 'repeat enable and verify' { if ((Invoke-ManagedRoute $m $source $target $state Enable) -ne 'enabled' -or (Invoke-ManagedRoute $m $source $target $state Verify) -notmatch 'enabled') { throw 'verify failed' } }

@@ -10,7 +10,7 @@ $count=0
 $probe=Join-Path $run 'layout with spaces'
 $probeScripts=Join-Path $probe 'GTA V Enhanced Mods\Scripts'
 New-Item -ItemType Directory -Path $probeScripts -Force | Out-Null
-Set-Content -LiteralPath (Join-Path $probeScripts 'Manage-Mods.ps1') -Value 'param([string]$Action) Write-Output "ACTION=$Action"; exit 0'
+Set-Content -LiteralPath (Join-Path $probeScripts 'Manage-Mods.ps1') -Value 'param([string]$Action,[switch]$Interactive) Write-Output "ACTION=$Action INTERACTIVE=$([bool]$Interactive)"; exit 0'
 $launchers=@(
     @{file='Mod Status.cmd';action='Status'},@{file='Enable Mods.cmd';action='Enable'},@{file='Disable Mods.cmd';action='Disable'},
     @{file='Verify Mods.cmd';action='Verify'},@{file='Backup Mods.cmd';action='Backup'},@{file='Restore Mods.cmd';action='Restore'},
@@ -22,7 +22,8 @@ foreach($case in $launchers) {
     $start=[Diagnostics.ProcessStartInfo]::new(); $start.FileName='cmd.exe'; $start.UseShellExecute=$false; $start.CreateNoWindow=$true; $start.RedirectStandardOutput=$true; $start.RedirectStandardError=$true
     $start.Arguments='/d /c call "'+$path+'" < NUL'
     $process=[Diagnostics.Process]::Start($start); $out=$process.StandardOutput.ReadToEnd(); $err=$process.StandardError.ReadToEnd(); $process.WaitForExit()
-    if ($process.ExitCode -ne 0 -or ($out+$err) -notlike "*ACTION=$($case.action)*") { throw "Launcher action mismatch: $($case.file): $out $err" }
+    $interactive=$case.action -in 'Enable','Disable','Backup','Restore','Recover','Uninstall'
+    if ($process.ExitCode -ne 0 -or ($out+$err) -notlike "*ACTION=$($case.action) INTERACTIVE=$interactive*") { throw "Launcher action mismatch: $($case.file): $out $err" }
     $count++; "PASS launcher layout and action: $($case.file)"
 }
 foreach($case in @(@{file='Enable Mods.cmd';expected='BLOCKED'},@{file='Backup Game Saves.cmd';expected='save location has not been verified'})) {
@@ -48,8 +49,11 @@ $settings=Join-Path $game 'RampageFiles\Settings.json'; Set-Content -LiteralPath
 New-Item -ItemType Directory -Path (Join-Path (Join-Path $state 'Backups') 'incomplete-fixture') | Out-Null
 $restoreLauncher=Join-Path $run 'GTA V - Restore Mods.cmd'; Copy-Item -LiteralPath (Join-Path $launcherRoot 'Restore Mods.cmd') -Destination $restoreLauncher
 $start=[Diagnostics.ProcessStartInfo]::new(); $start.FileName='cmd.exe'; $start.UseShellExecute=$false; $start.CreateNoWindow=$true; $start.RedirectStandardOutput=$true; $start.RedirectStandardError=$true; $start.RedirectStandardInput=$true
-$start.Arguments='/d /c call "'+$restoreLauncher+'" -FixtureRoot "'+$fixture+'" -Replace'
-$process=[Diagnostics.Process]::Start($start); $process.StandardInput.WriteLine('1'); $process.StandardInput.Close(); $out=$process.StandardOutput.ReadToEnd(); $err=$process.StandardError.ReadToEnd(); $process.WaitForExit()
+$start.Arguments='/d /c call "'+$restoreLauncher+'" -FixtureRoot "'+$fixture+'"'
+$process=[Diagnostics.Process]::Start($start); $process.StandardInput.WriteLine('1'); $process.StandardInput.WriteLine('NO'); $process.StandardInput.Close(); $out=$process.StandardOutput.ReadToEnd(); $err=$process.StandardError.ReadToEnd(); $process.WaitForExit()
+if ($process.ExitCode -eq 0 -or ($out+$err) -notlike '*Restore cancelled*' -or (Get-Content -LiteralPath $settings) -ne 'newer fixture setting') { throw "Restore launcher failed to preserve settings after cancellation: $out $err" }
+$count++; 'PASS launcher declines replacement and preserves settings'
+$process=[Diagnostics.Process]::Start($start); $process.StandardInput.WriteLine('1'); $process.StandardInput.WriteLine('REPLACE'); $process.StandardInput.Close(); $out=$process.StandardOutput.ReadToEnd(); $err=$process.StandardError.ReadToEnd(); $process.WaitForExit()
 if ($process.ExitCode -ne 0 -or ($out+$err) -notlike "*$backup*" -or ($out+$err) -like '*incomplete-fixture*' -or (Get-Content -LiteralPath $settings) -ne 'original RampageFiles\Settings.json') { throw "Restore launcher selection failed: $out $err" }
 $preserved=@(Get-ChildItem -LiteralPath (Join-Path $state 'Backups') -Directory | Where-Object { $p=Join-Path $_.FullName 'RampageFiles\Settings.json'; (Test-Path -LiteralPath $p) -and (Get-Content -LiteralPath $p) -eq 'newer fixture setting' })
 if (-not $preserved.Count) { throw 'Restore launcher did not preserve current settings.' }

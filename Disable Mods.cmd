@@ -5,7 +5,7 @@ if errorlevel 1 (
   pause
   exit /b 1
 )
-pwsh.exe -NoProfile -File "%~dp0GTA V Enhanced Mods\Scripts\Manage-Mods.ps1" -Action Disable
+pwsh.exe -NoProfile -File "%~dp0GTA V Enhanced Mods\Scripts\Manage-Mods.ps1" -Action Disable -Interactive
 set "result=%errorlevel%"
 echo Exit code: %result%
 pause

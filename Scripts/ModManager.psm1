@@ -237,13 +237,8 @@ function Install-Managed($Manifest,[string]$SourceRoot,[string]$Target,[string]$
     if (Get-State $StateRoot) { return Test-Deployment $Manifest $Target $StateRoot }
     foreach ($f in $Manifest.files) { $dst=Resolve-ManagedPath $Target $f.destination; if (Test-Path -LiteralPath $dst) { throw "Destination collision: $dst" } }
     Assert-DirectoryInventory $Manifest $Target
-    if ($WhatIf) { return 'Would install managed files.' }
-    Invoke-WithLock $StateRoot {
-        Assert-NoTransactionArtifacts $StateRoot
-        $null=Test-ComponentManifest $Manifest $SourceRoot
-        if (Get-State $StateRoot) { throw 'Deployment changed during preparation.' }
-        foreach ($f in $Manifest.files) { if (Test-Path -LiteralPath (Resolve-ManagedPath $Target $f.destination)) { throw 'Destination collision during preparation.' } }
-        $plan=@(foreach ($f in $Manifest.files) {
+    $buildPlan={
+        foreach ($f in $Manifest.files) {
             $src=Resolve-ManagedPath $SourceRoot $f.source; $expectedHash=$f.hash
             if (Test-Mutable $f) {
                 if ([IO.Path]::GetExtension($f.destination) -notin @('.json','.xml','.ini','.txt')) { throw "Unsafe mutable file type: $($f.destination)" }
@@ -256,7 +251,29 @@ function Install-Managed($Manifest,[string]$SourceRoot,[string]$Target,[string]$
             $actualHash=Get-Hash $src
             if ($actualHash -ne $expectedHash) { throw "Source changed after verification: $src" }
             [pscustomobject]@{destination=$f.destination;source=$src;hash=$actualHash}
-        })
+        }
+    }
+    if ($WhatIf) {
+        $plan=@(& $buildPlan)
+        "Would install managed files."
+        foreach ($file in $plan) { "Would create file: $($file.destination) [SHA-256 $($file.hash)]" }
+        $directories=@(Get-ManifestDirectories $Manifest)
+        $directories+=@($plan | ForEach-Object { Split-Path -Parent $_.destination } | Where-Object { $_ })
+        $missing=[Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
+        foreach ($directory in $directories) {
+            for ($parent=$directory; $parent; $parent=Split-Path -Parent $parent) {
+                if (!(Test-Path -LiteralPath (Resolve-ManagedPath $Target $parent))) { $null=$missing.Add($parent) }
+            }
+        }
+        foreach ($directory in ($missing | Sort-Object)) { "Would create directory: $directory" }
+        return
+    }
+    Invoke-WithLock $StateRoot {
+        Assert-NoTransactionArtifacts $StateRoot
+        $null=Test-ComponentManifest $Manifest $SourceRoot
+        if (Get-State $StateRoot) { throw 'Deployment changed during preparation.' }
+        foreach ($f in $Manifest.files) { if (Test-Path -LiteralPath (Resolve-ManagedPath $Target $f.destination)) { throw 'Destination collision during preparation.' } }
+        $plan=@(& $buildPlan)
         $journal=Join-Path $StateRoot 'journal.json'
         $record=@{schema=1;id=[guid]::NewGuid().ToString('N');operation='install';target=[IO.Path]::GetFullPath($Target);manifest=(Get-ManifestIdentity $Manifest);completed=@();files=@($plan | ForEach-Object { @{destination=$_.destination;hash=$_.hash} })}
         Write-NewJournal $StateRoot $record
@@ -362,7 +379,7 @@ function Get-ManagedBackupStatus($Manifest,[string]$Target,[string]$StateRoot) {
     }
     [pscustomobject]@{ValidCount=$valid.Count;InvalidCount=$invalid.Count;Latest=if($valid.Count){$valid[0]}else{$null};ValidPaths=@($valid)}
 }
-function Restore-Managed($Manifest,[string]$SourceRoot,[string]$Target,[string]$StateRoot,[string]$BackupPath,[switch]$Replace,[switch]$WhatIf) {
+function Restore-Managed($Manifest,[string]$SourceRoot,[string]$Target,[string]$StateRoot,[string]$BackupPath,[switch]$Replace,[switch]$WhatIf,[switch]$Interactive) {
     Assert-ManagedRole $SourceRoot 'Source'; Assert-ManagedRole $Target 'Target'; Assert-ManagedRole $StateRoot 'State'
     $paths=@($SourceRoot,$Target,$StateRoot) | ForEach-Object { [IO.Path]::GetFullPath($_).TrimEnd('\') }
     for($i=0;$i -lt $paths.Count;$i++){for($j=$i+1;$j -lt $paths.Count;$j++){if($paths[$i] -eq $paths[$j] -or $paths[$i].StartsWith($paths[$j]+'\',[StringComparison]::OrdinalIgnoreCase) -or $paths[$j].StartsWith($paths[$i]+'\',[StringComparison]::OrdinalIgnoreCase)){throw 'Source, target, and state paths must not overlap.'}}}
@@ -380,12 +397,28 @@ function Restore-Managed($Manifest,[string]$SourceRoot,[string]$Target,[string]$
         $isMutable=@($Manifest.files | Where-Object { $_.destination -eq $relative -and (Test-Mutable $_) }).Count -eq 1
         if ($isMutable -and [IO.Path]::GetExtension($relative) -notin @('.json','.xml','.ini','.txt')) { throw "Unsafe mutable file type: $relative" }
         $isData=$relative -match '^RampageFiles\\(Saved Vehicles|Saved Outfits|Saved Loadouts|Saved Teleports|Map Mods|IPLS|Language|Spooner\\(INI|JSON|XML))\\' -and [IO.Path]::GetExtension($relative) -in @('.json','.xml','.ini','.txt')
-        if ($isMutable -or $isData) { $src=Resolve-ManagedPath $snapshot $relative; $dst=Resolve-ManagedPath $Target $relative; if ((Test-Path -LiteralPath $dst) -and (Get-Hash $dst) -ne $entry.hash -and -not $Replace) { throw "Restore collision; replacement requires explicit authorization: $dst" }; [pscustomobject]@{source=$src;destination=$dst;hash=$entry.hash} }
+        if ($isMutable -or $isData) {
+            $src=Resolve-ManagedPath $snapshot $relative
+            $dst=Resolve-ManagedPath $Target $relative
+            $existing=if (Test-Path -LiteralPath $dst) { Get-Hash $dst }
+            [pscustomobject]@{source=$src;destination=$dst;hash=$entry.hash;existing=$existing}
+        }
     })
+    $collisions=@($files | Where-Object { $_.existing -and $_.existing -ne $_.hash })
+    if ($collisions.Count -and !$Replace) {
+        if (!$Interactive -or $WhatIf) { throw "Restore collision; replacement requires explicit authorization: $($collisions[0].destination)" }
+        foreach ($file in $collisions) { Write-Host "Would replace: $($file.destination)" }
+        if ((Read-Host 'Current data will be backed up first. Type REPLACE to continue') -cne 'REPLACE') { throw 'Restore cancelled. Existing settings were preserved.' }
+        $Replace=$true
+    }
     if ($WhatIf) { return "Would restore $($files.Count) data files." }
     Invoke-WithLock $StateRoot {
         if ((Test-Deployment $Manifest $Target $StateRoot) -ne 'enabled' -or -not (Test-CompleteBackup $snapshot $Manifest $Target)) { throw 'Restore verification failed.' }
-        foreach($file in $files) { if ((Test-Path -LiteralPath $file.destination) -and (Get-Hash $file.destination) -ne $file.hash -and -not $Replace) { throw "Restore collision; replacement requires explicit authorization: $($file.destination)" } }
+        foreach($file in $files) {
+            $existing=if (Test-Path -LiteralPath $file.destination) { Get-Hash $file.destination }
+            if ($Interactive -and $existing -ne $file.existing) { throw "Restore cancelled; destination changed after preview: $($file.destination)" }
+            if ($existing -and $existing -ne $file.hash -and !$Replace) { throw "Restore collision; replacement requires explicit authorization: $($file.destination)" }
+        }
         if ($Replace) { $null=New-VerifiedSnapshot $Manifest $Target $StateRoot }
         $journal=Join-Path $StateRoot 'journal.json'
         $record=@{schema=1;id=[guid]::NewGuid().ToString('N');operation='restore';target=[IO.Path]::GetFullPath($Target);manifest=(Get-ManifestIdentity $Manifest);backup=(Split-Path -Leaf $snapshot);files=@($Manifest.files | ForEach-Object { @{destination=$_.destination;hash=$_.hash} })}
@@ -642,7 +675,7 @@ function Assert-ActualSafety($Context) {
     }
     if ($Context.Action -in @('Install','Enable') -and $Context.Profile -ne 'Vanilla') { Assert-CurrentSaveBackup $Context.State }
 }
-function Invoke-ManagedRoute($Manifest,[string]$SourceRoot,[string]$Target,[string]$StateRoot,[string]$Action,[string]$Profile='Rampage',[string]$BackupPath,[int]$BackupChoice=0,[switch]$Replace,[switch]$WhatIf) {
+function Invoke-ManagedRoute($Manifest,[string]$SourceRoot,[string]$Target,[string]$StateRoot,[string]$Action,[string]$Profile='Rampage',[string]$BackupPath,[int]$BackupChoice=0,[switch]$Replace,[switch]$WhatIf,[switch]$Interactive) {
     Assert-ManagedRole $SourceRoot 'Source'; Assert-ManagedRole $Target 'Target'; Assert-ManagedRole $StateRoot 'State'
     switch ($Action) {
         { $_ -in 'Status','Verify' } {
@@ -667,13 +700,13 @@ function Invoke-ManagedRoute($Manifest,[string]$SourceRoot,[string]$Target,[stri
                 if ($BackupChoice -lt 1 -or $BackupChoice -gt $available.ValidCount) { throw 'Invalid backup selection.' }
                 $BackupPath=$available.ValidPaths[$BackupChoice-1]
             }
-            Restore-Managed $Manifest $SourceRoot $Target $StateRoot -BackupPath $BackupPath -Replace:$Replace -WhatIf:$WhatIf
+            Restore-Managed $Manifest $SourceRoot $Target $StateRoot -BackupPath $BackupPath -Replace:$Replace -WhatIf:$WhatIf -Interactive:$Interactive
         }
         'Recover' { if ($WhatIf) { 'Would inspect and recover the transaction.' } else { Recover-Managed $Manifest $SourceRoot $Target $StateRoot } }
         default { throw "Unsupported managed action: $Action" }
     }
 }
-function Invoke-ActualGameAction([string]$Action,[string]$Profile='Rampage',[string]$BackupPath,[int]$BackupChoice=0,[switch]$Replace,[switch]$AuthorizeDeployment,[switch]$WhatIf) {
+function Invoke-ActualGameAction([string]$Action,[string]$Profile='Rampage',[string]$BackupPath,[int]$BackupChoice=0,[switch]$Replace,[switch]$AuthorizeDeployment,[switch]$WhatIf,[switch]$Interactive) {
     if ($Action -notin @('Status','Verify','Install','Enable','Disable','Backup','Restore','BackupGameSaves','Recover','Uninstall') -or $Profile -notin @('Vanilla','Rampage')) { throw 'BLOCKED: unsupported action or profile.' }
     $root=[IO.Path]::GetFullPath((Split-Path -Parent $PSScriptRoot)).TrimEnd('\')
     if ($root -ine $script:ActualRoot) {
@@ -686,7 +719,9 @@ function Invoke-ActualGameAction([string]$Action,[string]$Profile='Rampage',[str
     $policyPath=Join-Path $root 'Manifests\DeploymentApproval.json'; Assert-NoLinks $policyPath
     if (!(Test-Path -LiteralPath $policyPath -PathType Leaf)) { throw 'BLOCKED: deployment review record missing.' }
     $policy=Get-Content -LiteralPath $policyPath -Raw | ConvertFrom-Json
-    Assert-ReviewedDeploymentPolicy $policy $Action ([bool]$AuthorizeDeployment)
+    $promptForAuthorization=$Interactive -and !$AuthorizeDeployment -and $Action -notin @('Status','Verify')
+    $policyAction=if ($promptForAuthorization) { 'Verify' } else { $Action }
+    Assert-ReviewedDeploymentPolicy $policy $policyAction ([bool]$AuthorizeDeployment)
     $inventoryPath=Join-Path $root 'Manifests\Components.json'; $profilePath=Join-Path $root 'Profiles\Rampage.json'
     Assert-NoLinks $inventoryPath; Assert-NoLinks $profilePath
     if ((Get-Hash $inventoryPath) -ne $policy.inventorySha256 -or (Get-Hash $profilePath) -ne $policy.profileSha256) { throw 'BLOCKED: inventory or profile is not the reviewed revision.' }
@@ -706,7 +741,17 @@ function Invoke-ActualGameAction([string]$Action,[string]$Profile='Rampage',[str
     Assert-ActualSafety $context
     $script:ActualContext=$context
     try {
-        Invoke-ManagedRoute $manifest $context.Source $context.Target $context.State $Action $Profile -BackupPath $BackupPath -BackupChoice $BackupChoice -Replace:$Replace -WhatIf:$WhatIf
+        if ($promptForAuthorization -and !$WhatIf) {
+            if ($Action -in @('Install','Enable') -and $Profile -ne 'Vanilla') {
+                Invoke-ManagedRoute $manifest $context.Source $context.Target $context.State $Action $Profile -WhatIf | ForEach-Object { Write-Host $_ }
+            }
+            if ((Read-Host "Type $($Action.ToUpperInvariant()) to authorize $Action for $($context.Target)") -cne $Action.ToUpperInvariant()) {
+                throw "$Action cancelled. No changes made."
+            }
+            $AuthorizeDeployment=$true
+            Assert-ReviewedDeploymentPolicy $policy $Action ([bool]$AuthorizeDeployment)
+        }
+        Invoke-ManagedRoute $manifest $context.Source $context.Target $context.State $Action $Profile -BackupPath $BackupPath -BackupChoice $BackupChoice -Replace:$Replace -WhatIf:$WhatIf -Interactive:$Interactive
     } finally { $script:ActualContext=$null }
 }
 
