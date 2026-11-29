@@ -25,7 +25,7 @@
 
 - `DeploymentApproval.json` remains `approved: false`.
 - Observed unresolved candidates: `RUNE64.dll` is unsigned; `socialclub.dll` and `version.dll` have Authenticode status `HashMismatch`. Their origin is not independently established.
-- Existing `version.dll` is therefore a material loader conflict. Do not replace, remove, patch, or route around it.
+- Existing `version.dll` is a material security finding and an unresolved load-path conflict.
 - Existing Script Hook archive provenance and staged third-party binary provenance remain insufficiently established. No game or trainer binary was executed by this review.
 - No verified Enhanced Story Mode save profile or `SGTA5####` save was found. `BackupGameSaves -WhatIf` correctly blocks; no backup was made and no save record was created.
 
