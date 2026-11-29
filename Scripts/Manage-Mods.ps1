@@ -36,7 +36,7 @@ if (!$FixtureRoot) {
         "Selected profile: $Profile"; 'Active profile: not established for actual game; deployment is BLOCKED.'
         $index=Join-Path $root 'Manifests\Components.json'; Assert-NoLinks $index
         if (Test-Path -LiteralPath $index -PathType Leaf) { $inventory=Get-Content -LiteralPath $index -Raw | ConvertFrom-Json; foreach($c in $inventory.components) { "Component: $($c.name) $($c.version)" } }
-        try { Verify-Staged } catch { "Staged component integrity: FAILED or unavailable: $($_.Exception.Message)" }
+        try { Verify-Staged } catch { throw "Staged component integrity: FAILED or unavailable: $($_.Exception.Message)" }
         "Backup directory present: $(Test-Path -LiteralPath (Join-Path $root 'Backups') -PathType Container) (contents not validated)."
         'Actual transaction status: not established; legacy simulation and backups preserved.'
         'Runtime compatibility: UNVERIFIED. Disabled managed mods do not establish a clean game.'; return
