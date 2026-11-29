@@ -1,10 +1,11 @@
 $ErrorActionPreference='Stop'
 $root=Split-Path -Parent $PSScriptRoot
+$launcherRoot=if (Test-Path -LiteralPath (Join-Path $root 'Enable Mods.cmd')) { $root } else { Join-Path (Split-Path -Parent $root) 'Grand-Theft-Auto-V-Enhanced-Edition-Mods' }
 $run=Join-Path (Join-Path $root 'Engine Tests') ('launcher test '+[guid]::NewGuid().ToString('N'))
 $operational=Join-Path $run 'GTA V Enhanced Mods\Scripts'
 New-Item -ItemType Directory -Path $operational -Force | Out-Null
 Copy-Item -LiteralPath (Join-Path $PSScriptRoot 'Manage-Mods.ps1'),(Join-Path $PSScriptRoot 'ModManager.psm1') -Destination $operational
-Copy-Item -LiteralPath (Join-Path $root 'Enable Mods.cmd'),(Join-Path $root 'Backup Game Saves.cmd') -Destination $run
+Copy-Item -LiteralPath (Join-Path $launcherRoot 'Enable Mods.cmd'),(Join-Path $launcherRoot 'Backup Game Saves.cmd') -Destination $run
 $count=0
 $probe=Join-Path $run 'layout with spaces'
 $probeScripts=Join-Path $probe 'GTA V Enhanced Mods\Scripts'
@@ -17,7 +18,7 @@ $launchers=@(
 )
 foreach($case in $launchers) {
     $path=Join-Path $probe ('GTA V - '+$case.file)
-    Copy-Item -LiteralPath (Join-Path $root $case.file) -Destination $path
+    Copy-Item -LiteralPath (Join-Path $launcherRoot $case.file) -Destination $path
     $start=[Diagnostics.ProcessStartInfo]::new(); $start.FileName='cmd.exe'; $start.UseShellExecute=$false; $start.CreateNoWindow=$true; $start.RedirectStandardOutput=$true; $start.RedirectStandardError=$true
     $start.Arguments='/d /c call "'+$path+'" < NUL'
     $process=[Diagnostics.Process]::Start($start); $out=$process.StandardOutput.ReadToEnd(); $err=$process.StandardError.ReadToEnd(); $process.WaitForExit()
