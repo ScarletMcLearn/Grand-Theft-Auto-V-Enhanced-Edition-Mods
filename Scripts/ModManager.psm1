@@ -27,16 +27,31 @@ function Resolve-ManagedPath([string]$Root,[string]$Relative) {
     return $p
 }
 function Get-Hash([string]$Path) { (Get-FileHash -LiteralPath $Path -Algorithm SHA256).Hash }
-function Copy-VerifiedReplacement([string]$Source,[string]$Destination,[string]$ExpectedHash,[bool]$Replace) {
+function Invoke-FixtureCheckpoint([string]$Name,[string]$Path) {
+    if ($env:MOD_MANAGER_TEST_CHECKPOINT -ne $Name) { return }
+    Assert-FixturePath $Path
+    $signal=[string]$env:MOD_MANAGER_TEST_SIGNAL
+    if (-not $signal) { throw 'Fixture checkpoint signal path is missing.' }
+    Assert-FixturePath $signal
+    [IO.File]::WriteAllText($signal,$Name)
+    for ($i=0; $i -lt 300; $i++) { Start-Sleep -Milliseconds 100 }
+    throw 'Fixture checkpoint timed out.'
+}
+function Copy-VerifiedReplacement([string]$Source,[string]$Destination,[string]$ExpectedHash,[bool]$Replace,[string]$TransactionId='') {
     Assert-NoLinks $Source; Assert-NoLinks $Destination
     $existed=Test-Path -LiteralPath $Destination -PathType Leaf
     if ((Test-Path -LiteralPath $Destination) -and -not $existed) { throw "Destination is not a file: $Destination" }
     if ($existed -and -not $Replace) { throw "Restore collision: $Destination" }
     $oldHash=if ($existed) { Get-Hash $Destination } else { $null }
-    $temp=Join-Path (Split-Path -Parent $Destination) ('.modmanager-'+[guid]::NewGuid().ToString('N')+'.tmp')
+    if (!$TransactionId) { $TransactionId=[guid]::NewGuid().ToString('N') }
+    if ($TransactionId -notmatch '^[a-f0-9]{32}$') { throw 'Invalid transaction identifier.' }
+    $temp=Join-Path (Split-Path -Parent $Destination) ('.modmanager-'+$TransactionId+'-'+[guid]::NewGuid().ToString('N')+'.tmp')
     Assert-NoLinks $temp
+    $owned=$false
     try {
         $out=[IO.File]::Open($temp,[IO.FileMode]::CreateNew,[IO.FileAccess]::Write,[IO.FileShare]::None)
+        $owned=$true
+        try { Invoke-FixtureCheckpoint 'copy-open' $Destination } catch { $out.Dispose(); throw }
         try { $inputStream=[IO.File]::OpenRead($Source); try { $inputStream.CopyTo($out); $out.Flush($true) } finally { $inputStream.Dispose() } } finally { $out.Dispose() }
         if ((Get-Hash $temp) -ne $ExpectedHash) { throw "Temporary copy hash mismatch: $Destination" }
         Assert-NoLinks $Destination
@@ -44,7 +59,7 @@ function Copy-VerifiedReplacement([string]$Source,[string]$Destination,[string]$
         elseif (Test-Path -LiteralPath $Destination) { throw "Destination appeared during copy: $Destination" }
         [IO.File]::Move($temp,$Destination,$existed)
         if ((Get-Hash $Destination) -ne $ExpectedHash) { throw "Restored file hash mismatch: $Destination" }
-    } finally { if (Test-Path -LiteralPath $temp -PathType Leaf) { Remove-Item -LiteralPath $temp -Force } }
+    } finally { if ($owned -and (Test-Path -LiteralPath $temp -PathType Leaf)) { Remove-Item -LiteralPath $temp -Force } }
 }
 function Test-Mutable($File) { return $File.mutable }
 function Get-ManifestIdentity($Manifest) {
@@ -197,15 +212,14 @@ function Install-Managed($Manifest,[string]$SourceRoot,[string]$Target,[string]$
             foreach ($f in $plan) {
                 $src=$f.source; Assert-NoLinks $src; $dst=Resolve-ManagedPath $Target $f.destination
                 New-Item -ItemType Directory -Path (Split-Path -Parent $dst) -Force | Out-Null
-                $out = [IO.File]::Open($dst,[IO.FileMode]::CreateNew,[IO.FileAccess]::Write,[IO.FileShare]::None)
+                Copy-VerifiedReplacement $src $dst $f.hash $false $record.id
                 $created.Add($dst)
-                try { $inputStream = [IO.File]::OpenRead($src); try { $inputStream.CopyTo($out); $out.Flush($true) } finally { $inputStream.Dispose() } } finally { $out.Dispose() }
-                if ((Get-Hash $dst) -ne $f.hash) { throw "Copy verification failed: $dst" }
                 $record.completed+= $f.destination
                 Update-Journal $StateRoot $record
             }
             $ledger=Join-Path $StateRoot 'deployment.json'
             $temporary=Join-Path $StateRoot 'deployment.pending.json'
+            Invoke-FixtureCheckpoint 'install-before-ledger' $Target
             @{schema=2;target=[IO.Path]::GetFullPath($Target);manifest=(Get-ManifestIdentity $Manifest);files=@($Manifest.files | ForEach-Object { @{destination=$_.destination;hash=$_.hash} })} | ConvertTo-Json -Depth 8 | Set-Content -LiteralPath $temporary -Encoding UTF8
             Move-Item -LiteralPath $temporary -Destination $ledger
             $committed=$true
@@ -250,6 +264,7 @@ function New-VerifiedSnapshot($Manifest,[string]$Target,[string]$StateRoot) {
         New-Item -ItemType Directory -Path (Split-Path -Parent $out) -Force | Out-Null
         Copy-Item -LiteralPath $item.path -Destination $out
         if ((Get-Hash $out) -ne (Get-Hash $item.path)) { throw "Preservation failed: $($item.path)" }
+        Invoke-FixtureCheckpoint 'backup-copy' $Target
     }
     $backupFiles=@(foreach($item in $copies) { $out=Resolve-ManagedPath $snapshot $item.relative; [ordered]@{path=$item.relative;hash=(Get-Hash $out)} })
     foreach($f in $Manifest.files) { if (-not (Test-Mutable $f) -and (Get-Hash (Resolve-ManagedPath $snapshot $f.destination)) -ne $f.hash) { throw "Immutable backup hash mismatch: $($f.destination)" } }
@@ -307,11 +322,15 @@ function Restore-Managed($Manifest,[string]$SourceRoot,[string]$Target,[string]$
         if ((Test-Deployment $Manifest $Target $StateRoot) -ne 'enabled' -or -not (Test-CompleteBackup $snapshot $Manifest $Target)) { throw 'Restore verification failed.' }
         foreach($file in $files) { if ((Test-Path -LiteralPath $file.destination) -and (Get-Hash $file.destination) -ne $file.hash -and -not $Replace) { throw "Restore collision; replacement requires explicit authorization: $($file.destination)" } }
         if ($Replace) { $null=New-VerifiedSnapshot $Manifest $Target $StateRoot }
+        $journal=Join-Path $StateRoot 'journal.json'
+        $record=@{schema=1;id=[guid]::NewGuid().ToString('N');operation='restore';target=[IO.Path]::GetFullPath($Target);manifest=(Get-ManifestIdentity $Manifest);backup=(Split-Path -Leaf $snapshot);files=@($Manifest.files | ForEach-Object { @{destination=$_.destination;hash=$_.hash} })}
+        Write-NewJournal $StateRoot $record
         foreach($file in $files) {
             if ((Test-Path -LiteralPath $file.destination) -and (Get-Hash $file.destination) -eq $file.hash) { continue }
             New-Item -ItemType Directory -Path (Split-Path -Parent $file.destination) -Force | Out-Null
-            Copy-VerifiedReplacement $file.source $file.destination $file.hash ([bool]$Replace)
+            Copy-VerifiedReplacement $file.source $file.destination $file.hash ([bool]$Replace) $record.id
         }
+        Remove-Item -LiteralPath $journal -Force
         "Restored $($files.Count) data files."
     } -Target $Target
 }
@@ -355,6 +374,7 @@ function Remove-Managed($Manifest,[string]$SourceRoot,[string]$Target,[string]$S
                 $backup=Resolve-ManagedPath $snapshot $f.destination
                 if ((Get-Hash $p) -ne (Get-Hash $backup)) { throw "Managed file changed during removal: $p" }
                 Remove-Item -LiteralPath $p -Force; $removed.Add($f.destination)
+                Invoke-FixtureCheckpoint 'remove-after-delete' $Target
             }
             Remove-Item -LiteralPath (Join-Path $StateRoot 'deployment.json') -Force
             $committed=$true
@@ -364,7 +384,8 @@ function Remove-Managed($Manifest,[string]$SourceRoot,[string]$Target,[string]$S
                 foreach ($relative in $removed) {
                     $p=Resolve-ManagedPath $Target $relative
                     if (Test-Path -LiteralPath $p) { throw "Rollback refused to overwrite: $p" }
-                    Copy-Item -LiteralPath (Resolve-ManagedPath $snapshot $relative) -Destination $p
+                    $expected=@($record.files | Where-Object { $_.destination -eq $relative })[0].hash
+                    Copy-VerifiedReplacement (Resolve-ManagedPath $snapshot $relative) $p $expected $false $record.id
                 }
                 Remove-Item -LiteralPath $journal -Force
             }
@@ -384,9 +405,19 @@ function Recover-Managed($Manifest,[string]$SourceRoot,[string]$Target,[string]$
             if (Get-Item -LiteralPath $artifact -Force -ErrorAction SilentlyContinue) { throw "Ambiguous temporary transaction artifact; preserve for manual inspection: $artifact" }
         }
         $journal=Join-Path $StateRoot 'journal.json'; Assert-NoLinks $journal
-        if (-not (Test-Path -LiteralPath $journal -PathType Leaf)) { return 'no transaction' }
+        if (-not (Test-Path -LiteralPath $journal -PathType Leaf)) {
+            $backupRoot=Join-Path $StateRoot 'Backups'; Assert-NoLinks $backupRoot
+            foreach($dir in @(Get-ChildItem -LiteralPath $backupRoot -Directory -ErrorAction SilentlyContinue)) { if (-not (Test-Path -LiteralPath (Join-Path $dir.FullName 'backup-complete.json') -PathType Leaf)) { throw "Incomplete backup requires manual inspection; preserve: $($dir.FullName)" } }
+            return 'no transaction'
+        }
         try { $j=Get-Content -LiteralPath $journal -Raw | ConvertFrom-Json } catch { throw 'Invalid recovery journal.' }
-        if ($j.schema -ne 1 -or $j.id -notmatch '^[0-9a-f]{32}$' -or $j.operation -notin @('install','remove') -or $j.target -ne [IO.Path]::GetFullPath($Target) -or $j.manifest -ne (Get-ManifestIdentity $Manifest) -or @($j.files).Count -ne @($Manifest.files).Count) { throw 'Invalid recovery journal identity.' }
+        if ($j.schema -ne 1 -or $j.id -notmatch '^[0-9a-f]{32}$' -or $j.operation -notin @('install','remove','restore') -or $j.target -ne [IO.Path]::GetFullPath($Target) -or $j.manifest -ne (Get-ManifestIdentity $Manifest) -or @($j.files).Count -ne @($Manifest.files).Count) { throw 'Invalid recovery journal identity.' }
+        if ($j.operation -eq 'restore') {
+            if ($j.backup -notmatch '^\d{8}-\d{6}-\d{3}-[0-9a-f]{32}$') { throw 'Invalid recovery backup name.' }
+            $restoreBackup=Resolve-ManagedPath (Join-Path $StateRoot 'Backups') $j.backup
+            if (-not (Test-CompleteBackup $restoreBackup $Manifest $Target)) { throw 'Recovery backup incomplete.' }
+            throw "Interrupted restore requires manual inspection. Preserve journal: $journal ; backup: $restoreBackup ; target: $Target"
+        }
         $snapshot=$null; $backupRecord=$null
         if ($j.operation -eq 'remove') {
             if ($j.backup -notmatch '^\d{8}-\d{6}-\d{3}-[0-9a-f]{32}$') { throw 'Invalid recovery backup name.' }
@@ -424,6 +455,11 @@ function Recover-Managed($Manifest,[string]$SourceRoot,[string]$Target,[string]$
         foreach($f in $Manifest.files) {
             $p=Resolve-ManagedPath $Target $f.destination
             $expected=@($j.files | Where-Object { $_.destination -eq $f.destination })[0].hash
+            $parent=Split-Path -Parent $p
+            if (Test-Path -LiteralPath $parent -PathType Container) {
+                $artifacts=@(Get-ChildItem -LiteralPath $parent -Filter ('.modmanager-'+$j.id+'-*.tmp') -Force)
+                if ($artifacts.Count) { throw "Transaction-owned temporary file requires manual inspection: $($artifacts[0].FullName)" }
+            }
             if (Test-Path -LiteralPath $p) {
                 if ($j.operation -eq 'install' -and -not $state -and -not $done.Contains([string]$f.destination)) { throw "Recovery cannot establish file ownership; preserve and inspect: $p" }
                 if (-not (Test-Path -LiteralPath $p -PathType Leaf) -or (Get-Hash $p) -ne $expected) { throw "Recovery conflict; preserve and inspect: $p" }
@@ -433,7 +469,7 @@ function Recover-Managed($Manifest,[string]$SourceRoot,[string]$Target,[string]$
         if ($j.operation -eq 'install' -and -not $state) {
             foreach($f in $Manifest.files) { $p=Resolve-ManagedPath $Target $f.destination; if (Test-Path -LiteralPath $p) { Remove-Item -LiteralPath $p -Force } }
         } elseif ($j.operation -eq 'remove' -and $state) {
-            foreach($f in $Manifest.files) { $p=Resolve-ManagedPath $Target $f.destination; if (-not (Test-Path -LiteralPath $p)) { New-Item -ItemType Directory -Path (Split-Path -Parent $p) -Force | Out-Null; Copy-Item -LiteralPath (Resolve-ManagedPath $snapshot $f.destination) -Destination $p } }
+            foreach($f in $Manifest.files) { $p=Resolve-ManagedPath $Target $f.destination; if (-not (Test-Path -LiteralPath $p)) { New-Item -ItemType Directory -Path (Split-Path -Parent $p) -Force | Out-Null; $expected=@($j.files | Where-Object { $_.destination -eq $f.destination })[0].hash; Copy-VerifiedReplacement (Resolve-ManagedPath $snapshot $f.destination) $p $expected $false $j.id } }
         }
         Remove-Item -LiteralPath $journal -Force
         return 'recovered'

@@ -59,6 +59,7 @@ $identity=& (Get-Module ModManager) { param($m) Get-ManifestIdentity $m } $manif
 $journal3=Join-Path $state3 'journal.json'
 function Write-TestJournal([string]$operation,[string]$backup) { $record=@{schema=1;id=[guid]::NewGuid().ToString('N');operation=$operation;target=[IO.Path]::GetFullPath($target3);manifest=$identity;completed=@('test.txt');files=@(@{destination='test.txt';hash=$hash})}; if ($backup) { $record.backup=$backup }; $record | ConvertTo-Json -Depth 6 | Set-Content -LiteralPath $journal3 }
 Check 'recovery production gate' { Expect 'Security gate' { Recover-Managed $manifest $src 'G:\Games\Grand Theft Auto V Enhanced' $state3 } }
+Check 'owned temporary evidence is preserved' { Write-TestJournal 'install' ''; $j=Get-Content -LiteralPath $journal3 -Raw | ConvertFrom-Json; $artifact=Join-Path $target3 ('.modmanager-'+$j.id+'-'+[guid]::NewGuid().ToString('N')+'.tmp'); Set-Content -LiteralPath $artifact -Value 'partial'; try { Expect 'Transaction-owned temporary file' { Recover-Managed $manifest $src $target3 $state3 }; if (!(Test-Path -LiteralPath $artifact) -or !(Test-Path -LiteralPath $journal3)) { throw 'transaction evidence was removed' } } finally { Remove-Item -LiteralPath $artifact; Remove-Item -LiteralPath $journal3 } }
 foreach ($artifactName in @('journal.pending.json','journal.next.json','deployment.pending.json')) {
     Check "temporary artifact $artifactName is preserved" {
         $artifact=Join-Path $state3 $artifactName; Set-Content -LiteralPath $artifact -Value 'incomplete evidence'
