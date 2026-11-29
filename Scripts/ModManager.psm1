@@ -1,6 +1,46 @@
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
 $script:FixtureRoot = Join-Path (Split-Path -Parent $PSScriptRoot) 'Engine Tests'
+$script:ActualContext=$null
+$script:ActualRoot='G:\Games\GTA V Enhanced Mods'
+$script:ActualTarget='G:\Games\Grand Theft Auto V Enhanced'
+
+function Assert-ManagedRole([string]$Path,[string]$Role) {
+    if ($null -eq $script:ActualContext) { Assert-FixturePath $Path; return }
+    $expected=$script:ActualContext[$Role]
+    if (!$expected -or [IO.Path]::GetFullPath($Path).TrimEnd('\') -ine $expected) { throw "Security gate: unauthorized $Role path: $Path" }
+    Assert-NoLinks $Path
+}
+function Get-ManagedBackupRoot([string]$StateRoot) {
+    Assert-ManagedRole $StateRoot 'State'
+    if ($null -ne $script:ActualContext) { return $script:ActualContext.Backups }
+    return (Join-Path $StateRoot 'Backups')
+}
+function Get-ManifestDirectories($Manifest) {
+    if ($Manifest -is [Collections.IDictionary]) {
+        if ($Manifest.Contains('directories')) { return @($Manifest.directories) }
+    } elseif ($Manifest.PSObject.Properties['directories']) { return @($Manifest.directories) }
+}
+function Assert-DirectoryInventory($Manifest,[string]$Target) {
+    $seen=[Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
+    foreach($relative in @(Get-ManifestDirectories $Manifest)) {
+        if (!$seen.Add([string]$relative)) { throw "Duplicate manifest directory: $relative" }
+        $p=Resolve-ManagedPath $Target $relative
+        $base=[IO.Path]::GetFullPath($Target).TrimEnd('\')
+        while ($p -ine $base) {
+            if ((Test-Path -LiteralPath $p) -and !(Test-Path -LiteralPath $p -PathType Container)) { throw "Required directory collision: $p" }
+            $p=Split-Path -Parent $p
+        }
+    }
+}
+function New-ManagedDirectories($Manifest,[string]$Target) {
+    Assert-DirectoryInventory $Manifest $Target
+    foreach($relative in @(Get-ManifestDirectories $Manifest)) {
+        New-Item -ItemType Directory -Path (Resolve-ManagedPath $Target $relative) -Force | Out-Null
+    }
+    # Leave directories in place, even if empty. Never delete untracked user data.
+}
+
 
 function Assert-FixturePath([string]$Path) {
     $base = [IO.Path]::GetFullPath($script:FixtureRoot).TrimEnd('\') + '\'
@@ -64,7 +104,8 @@ function Copy-VerifiedReplacement([string]$Source,[string]$Destination,[string]$
 function Test-Mutable($File) { return $File.mutable }
 function Get-ManifestIdentity($Manifest) {
     $items=@($Manifest.files | Sort-Object destination | ForEach-Object { [ordered]@{destination=$_.destination;hash=$_.hash;mutable=$_.mutable} })
-    $text=ConvertTo-Json -InputObject $items -Depth 5 -Compress
+    $dirs=@(Get-ManifestDirectories $Manifest | Sort-Object)
+    $text=if ($dirs.Count) { ConvertTo-Json -InputObject ([ordered]@{files=$items;directories=$dirs}) -Depth 5 -Compress } else { ConvertTo-Json -InputObject $items -Depth 5 -Compress }
     $sha=[Security.Cryptography.SHA256]::Create()
     try { return [Convert]::ToHexString($sha.ComputeHash([Text.Encoding]::UTF8.GetBytes($text))) } finally { $sha.Dispose() }
 }
@@ -120,10 +161,15 @@ function Convert-InventoryProfile($Inventory,$Profile) {
         foreach ($dependency in $component.dependencies) { if (!$chosen.Contains([string]$dependency)) { throw "Missing dependency: $dependency" } }
         foreach ($f in $component.files) { [pscustomobject]@{source=$f.source;destination=$f.destination;hash=$f.sha256;mutable=$f.mutable} }
     }
-    return [pscustomobject]@{schema=1;name=$Profile.name;files=@($files)}
+    $directories=@(foreach($component in $Inventory.components) {
+        if (!$chosen.Contains([string]$component.name)) { continue }
+        if ($component -is [Collections.IDictionary]) { if ($component.Contains('directories')) { $component.directories } }
+        elseif ($component.PSObject.Properties['directories']) { $component.directories }
+    })
+    return [pscustomobject]@{schema=1;name=$Profile.name;files=@($files);directories=$directories}
 }
 function Test-ComponentManifest($Manifest,[string]$SourceRoot) {
-    Assert-FixturePath $SourceRoot
+    Assert-ManagedRole $SourceRoot 'Source'
     if ($Manifest.schema -ne 1 -or $null -eq $Manifest.files -or !$Manifest.name) { throw 'Invalid manifest schema.' }
     $sources = [Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
     $destinations = [Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
@@ -137,16 +183,19 @@ function Test-ComponentManifest($Manifest,[string]$SourceRoot) {
     return $true
 }
 function Invoke-WithLock([string]$StateRoot,[scriptblock]$Operation,[string]$Target) {
-    Assert-FixturePath $StateRoot
-    if (-not $Target) { $Target=$StateRoot }; Assert-FixturePath $Target
+    Assert-ManagedRole $StateRoot 'State'
+    if (-not $Target) { $Target=$StateRoot }; Assert-ManagedRole $Target 'Target'
     $canonical=[IO.Path]::GetFullPath($Target).TrimEnd('\').ToUpperInvariant()
     $hasher=[Security.Cryptography.SHA256]::Create()
     try { $key=[Convert]::ToHexString($hasher.ComputeHash([Text.Encoding]::UTF8.GetBytes($canonical))) } finally { $hasher.Dispose() }
-    $lockDir=Join-Path $script:FixtureRoot '.locks'; Assert-NoLinks $lockDir
+    $lockDir=if ($null -ne $script:ActualContext) { Join-Path $StateRoot '.locks' } else { Join-Path $script:FixtureRoot '.locks' }; Assert-NoLinks $lockDir
     New-Item -ItemType Directory -Path $lockDir -Force | Out-Null
     $lockPath = Join-Path $lockDir ($key+'.lock'); Assert-NoLinks $lockPath
     try { $lock = [IO.File]::Open($lockPath,[IO.FileMode]::OpenOrCreate,[IO.FileAccess]::ReadWrite,[IO.FileShare]::None) } catch { throw 'Another operation holds the management lock.' }
-    try { & $Operation } finally { $lock.Dispose() }
+    try {
+        if ($null -ne $script:ActualContext) { Assert-ActualSafety $script:ActualContext }
+        & $Operation
+    } finally { $lock.Dispose() }
 }
 function Get-State([string]$StateRoot) {
     $path=Join-Path $StateRoot 'deployment.json'; Assert-NoLinks $path
@@ -160,8 +209,9 @@ function Assert-NoTransactionArtifacts([string]$StateRoot) {
     }
 }
 function Test-Deployment($Manifest,[string]$Target,[string]$StateRoot) {
-    Assert-FixturePath $Target; Assert-FixturePath $StateRoot
+    Assert-ManagedRole $Target 'Target'; Assert-ManagedRole $StateRoot 'State'
     Assert-NoTransactionArtifacts $StateRoot
+    Assert-DirectoryInventory $Manifest $Target
     $state=Get-State $StateRoot
     if (!$state) { foreach($f in $Manifest.files) { $p=Resolve-ManagedPath $Target $f.destination; if (Test-Path -LiteralPath $p) { throw "Disabled state has leftover or conflicting file: $p" } }; return 'disabled' }
     if (-not $state.PSObject.Properties['schema'] -or -not $state.PSObject.Properties['files'] -or -not $state.PSObject.Properties['target'] -or -not $state.PSObject.Properties['manifest'] -or $state.schema -ne 2 -or $state.target -ne [IO.Path]::GetFullPath($Target) -or $state.manifest -ne (Get-ManifestIdentity $Manifest) -or @($state.files).Count -ne @($Manifest.files).Count) { throw 'Deployment ledger incomplete or invalid.' }
@@ -172,10 +222,13 @@ function Test-Deployment($Manifest,[string]$Target,[string]$StateRoot) {
         if (!(Test-Path -LiteralPath $p -PathType Leaf)) { throw "Managed file missing: $p" }
         if ($matches[0].hash -ne $f.hash -or (!(Test-Mutable $f) -and (Get-Hash $p) -ne $f.hash)) { throw "Managed file changed or ledger tampered: $p" }
     }
+    foreach($relative in @(Get-ManifestDirectories $Manifest)) {
+        if (!(Test-Path -LiteralPath (Resolve-ManagedPath $Target $relative) -PathType Container)) { throw "Required directory missing: $relative" }
+    }
     return 'enabled'
 }
 function Install-Managed($Manifest,[string]$SourceRoot,[string]$Target,[string]$StateRoot,[switch]$WhatIf) {
-    Assert-FixturePath $SourceRoot; Assert-FixturePath $Target; Assert-FixturePath $StateRoot
+    Assert-ManagedRole $SourceRoot 'Source'; Assert-ManagedRole $Target 'Target'; Assert-ManagedRole $StateRoot 'State'
     $paths=@($SourceRoot,$Target,$StateRoot) | ForEach-Object { [IO.Path]::GetFullPath($_).TrimEnd('\') }
     for($i=0;$i -lt $paths.Count;$i++){for($j=$i+1;$j -lt $paths.Count;$j++){if($paths[$i] -eq $paths[$j] -or $paths[$i].StartsWith($paths[$j]+'\',[StringComparison]::OrdinalIgnoreCase) -or $paths[$j].StartsWith($paths[$i]+'\',[StringComparison]::OrdinalIgnoreCase)){throw 'Source, target, and state paths must not overlap.'}}}
     Assert-NoLinks $SourceRoot; Assert-NoLinks $Target; Assert-NoLinks $StateRoot
@@ -183,6 +236,7 @@ function Install-Managed($Manifest,[string]$SourceRoot,[string]$Target,[string]$
     Assert-NoTransactionArtifacts $StateRoot
     if (Get-State $StateRoot) { return Test-Deployment $Manifest $Target $StateRoot }
     foreach ($f in $Manifest.files) { $dst=Resolve-ManagedPath $Target $f.destination; if (Test-Path -LiteralPath $dst) { throw "Destination collision: $dst" } }
+    Assert-DirectoryInventory $Manifest $Target
     if ($WhatIf) { return 'Would install managed files.' }
     Invoke-WithLock $StateRoot {
         Assert-NoTransactionArtifacts $StateRoot
@@ -193,7 +247,7 @@ function Install-Managed($Manifest,[string]$SourceRoot,[string]$Target,[string]$
             $src=Resolve-ManagedPath $SourceRoot $f.source; $expectedHash=$f.hash
             if (Test-Mutable $f) {
                 if ([IO.Path]::GetExtension($f.destination) -notin @('.json','.xml','.ini','.txt')) { throw "Unsafe mutable file type: $($f.destination)" }
-                $backupRoot=Join-Path $StateRoot 'Backups'; Assert-NoLinks $backupRoot
+                $backupRoot=Get-ManagedBackupRoot $StateRoot; Assert-NoLinks $backupRoot
                 $candidates=@(Get-ChildItem -LiteralPath $backupRoot -Directory -ErrorAction SilentlyContinue | Sort-Object Name -Descending)
                 $latest=$null
                 foreach($candidate in $candidates) { if (Test-CompleteBackup $candidate.FullName $Manifest $Target) { $latest=$candidate; break }; throw "Incomplete newer backup requires manual review: $($candidate.FullName)" }
@@ -209,6 +263,7 @@ function Install-Managed($Manifest,[string]$SourceRoot,[string]$Target,[string]$
         $created=[Collections.Generic.List[string]]::new()
         $committed=$false
         try {
+            New-ManagedDirectories $Manifest $Target
             foreach ($f in $plan) {
                 $src=$f.source; Assert-NoLinks $src; $dst=Resolve-ManagedPath $Target $f.destination
                 New-Item -ItemType Directory -Path (Split-Path -Parent $dst) -Force | Out-Null
@@ -245,7 +300,7 @@ function Install-Managed($Manifest,[string]$SourceRoot,[string]$Target,[string]$
     } -Target $Target
 }
 function New-VerifiedSnapshot($Manifest,[string]$Target,[string]$StateRoot) {
-    $dataDirs=@('RampageFiles\Saved Vehicles','RampageFiles\Saved Outfits','RampageFiles\Saved Loadouts','RampageFiles\Saved Teleports','RampageFiles\Spooner\INI','RampageFiles\Spooner\JSON','RampageFiles\Spooner\XML')
+    $dataDirs=@('RampageFiles\Saved Vehicles','RampageFiles\Saved Outfits','RampageFiles\Saved Loadouts','RampageFiles\Saved Teleports','RampageFiles\Spooner\INI','RampageFiles\Spooner\JSON','RampageFiles\Spooner\XML','RampageFiles\Map Mods','RampageFiles\IPLS','RampageFiles\Language')
     $copies=[Collections.Generic.List[object]]::new()
     foreach ($f in $Manifest.files) {
         $mutable=Test-Mutable $f
@@ -262,10 +317,12 @@ function New-VerifiedSnapshot($Manifest,[string]$Target,[string]$StateRoot) {
         foreach ($file in Get-ChildItem -LiteralPath $path -File -Recurse -Force) {
             Assert-NoLinks $file.FullName
             if ($file.Extension -notin @('.json','.xml','.ini','.txt')) { throw "Unsafe generated data file: $($file.FullName)" }
-            $copies.Add([pscustomobject]@{relative=[IO.Path]::GetRelativePath($Target,$file.FullName);path=$file.FullName;mutable=$false})
+            $relative=[IO.Path]::GetRelativePath($Target,$file.FullName)
+            if (@($Manifest.files | Where-Object { $_.destination -eq $relative }).Count) { continue }
+            $copies.Add([pscustomobject]@{relative=$relative;path=$file.FullName;mutable=$false})
         }
     }
-    $snapshot=Join-Path (Join-Path $StateRoot 'Backups') ((Get-Date -Format 'yyyyMMdd-HHmmss-fff')+'-'+[guid]::NewGuid().ToString('N'))
+    $snapshot=Join-Path (Get-ManagedBackupRoot $StateRoot) ((Get-Date -Format 'yyyyMMdd-HHmmss-fff')+'-'+[guid]::NewGuid().ToString('N'))
     Assert-NoLinks $snapshot
     foreach ($item in $copies) {
         $out=Resolve-ManagedPath $snapshot $item.relative
@@ -284,7 +341,7 @@ function New-VerifiedSnapshot($Manifest,[string]$Target,[string]$StateRoot) {
     return $snapshot
 }
 function Backup-Managed($Manifest,[string]$SourceRoot,[string]$Target,[string]$StateRoot,[switch]$WhatIf) {
-    Assert-FixturePath $SourceRoot; Assert-FixturePath $Target; Assert-FixturePath $StateRoot
+    Assert-ManagedRole $SourceRoot 'Source'; Assert-ManagedRole $Target 'Target'; Assert-ManagedRole $StateRoot 'State'
     $paths=@($SourceRoot,$Target,$StateRoot) | ForEach-Object { [IO.Path]::GetFullPath($_).TrimEnd('\') }
     for($i=0;$i -lt $paths.Count;$i++){for($j=$i+1;$j -lt $paths.Count;$j++){if($paths[$i] -eq $paths[$j] -or $paths[$i].StartsWith($paths[$j]+'\',[StringComparison]::OrdinalIgnoreCase) -or $paths[$j].StartsWith($paths[$i]+'\',[StringComparison]::OrdinalIgnoreCase)){throw 'Source, target, and state paths must not overlap.'}}}
     $null=Test-ComponentManifest $Manifest $SourceRoot
@@ -297,8 +354,8 @@ function Backup-Managed($Manifest,[string]$SourceRoot,[string]$Target,[string]$S
     } -Target $Target
 }
 function Get-ManagedBackupStatus($Manifest,[string]$Target,[string]$StateRoot) {
-    Assert-FixturePath $Target; Assert-FixturePath $StateRoot
-    $base=Join-Path $StateRoot 'Backups'; Assert-NoLinks $base
+    Assert-ManagedRole $Target 'Target'; Assert-ManagedRole $StateRoot 'State'
+    $base=Get-ManagedBackupRoot $StateRoot; Assert-NoLinks $base
     $valid=[Collections.Generic.List[string]]::new(); $invalid=[Collections.Generic.List[string]]::new()
     foreach($dir in @(Get-ChildItem -LiteralPath $base -Directory -ErrorAction SilentlyContinue | Sort-Object Name -Descending)) {
         try { if (Test-CompleteBackup $dir.FullName $Manifest $Target) { $valid.Add($dir.FullName) } else { $invalid.Add($dir.FullName) } } catch { $invalid.Add($dir.FullName) }
@@ -306,11 +363,11 @@ function Get-ManagedBackupStatus($Manifest,[string]$Target,[string]$StateRoot) {
     [pscustomobject]@{ValidCount=$valid.Count;InvalidCount=$invalid.Count;Latest=if($valid.Count){$valid[0]}else{$null};ValidPaths=@($valid)}
 }
 function Restore-Managed($Manifest,[string]$SourceRoot,[string]$Target,[string]$StateRoot,[string]$BackupPath,[switch]$Replace,[switch]$WhatIf) {
-    Assert-FixturePath $SourceRoot; Assert-FixturePath $Target; Assert-FixturePath $StateRoot
+    Assert-ManagedRole $SourceRoot 'Source'; Assert-ManagedRole $Target 'Target'; Assert-ManagedRole $StateRoot 'State'
     $paths=@($SourceRoot,$Target,$StateRoot) | ForEach-Object { [IO.Path]::GetFullPath($_).TrimEnd('\') }
     for($i=0;$i -lt $paths.Count;$i++){for($j=$i+1;$j -lt $paths.Count;$j++){if($paths[$i] -eq $paths[$j] -or $paths[$i].StartsWith($paths[$j]+'\',[StringComparison]::OrdinalIgnoreCase) -or $paths[$j].StartsWith($paths[$i]+'\',[StringComparison]::OrdinalIgnoreCase)){throw 'Source, target, and state paths must not overlap.'}}}
     if (-not $BackupPath) { throw 'Select a backup directory.' }
-    $base=[IO.Path]::GetFullPath((Join-Path $StateRoot 'Backups')).TrimEnd('\')+'\'
+    $base=[IO.Path]::GetFullPath((Get-ManagedBackupRoot $StateRoot)).TrimEnd('\')+'\'
     $snapshot=[IO.Path]::GetFullPath($BackupPath)
     if (-not $snapshot.StartsWith($base,[StringComparison]::OrdinalIgnoreCase) -or (Split-Path -Parent $snapshot).TrimEnd('\') -ne $base.TrimEnd('\')) { throw 'Backup must be an immediate directory inside the fixture backup root.' }
     Assert-NoLinks $snapshot
@@ -322,7 +379,7 @@ function Restore-Managed($Manifest,[string]$SourceRoot,[string]$Target,[string]$
         $relative=[string]$entry.path
         $isMutable=@($Manifest.files | Where-Object { $_.destination -eq $relative -and (Test-Mutable $_) }).Count -eq 1
         if ($isMutable -and [IO.Path]::GetExtension($relative) -notin @('.json','.xml','.ini','.txt')) { throw "Unsafe mutable file type: $relative" }
-        $isData=$relative -match '^RampageFiles\\(Saved Vehicles|Saved Outfits|Saved Loadouts|Saved Teleports|Spooner\\(INI|JSON|XML))\\' -and [IO.Path]::GetExtension($relative) -in @('.json','.xml','.ini','.txt')
+        $isData=$relative -match '^RampageFiles\\(Saved Vehicles|Saved Outfits|Saved Loadouts|Saved Teleports|Map Mods|IPLS|Language|Spooner\\(INI|JSON|XML))\\' -and [IO.Path]::GetExtension($relative) -in @('.json','.xml','.ini','.txt')
         if ($isMutable -or $isData) { $src=Resolve-ManagedPath $snapshot $relative; $dst=Resolve-ManagedPath $Target $relative; if ((Test-Path -LiteralPath $dst) -and (Get-Hash $dst) -ne $entry.hash -and -not $Replace) { throw "Restore collision; replacement requires explicit authorization: $dst" }; [pscustomobject]@{source=$src;destination=$dst;hash=$entry.hash} }
     })
     if ($WhatIf) { return "Would restore $($files.Count) data files." }
@@ -357,7 +414,7 @@ function Backup-FixtureSaves([string]$SaveRoot,[string]$StateRoot,[switch]$WhatI
     return $destination
 }
 function Remove-Managed($Manifest,[string]$SourceRoot,[string]$Target,[string]$StateRoot,[switch]$WhatIf) {
-    Assert-FixturePath $SourceRoot; Assert-FixturePath $Target; Assert-FixturePath $StateRoot
+    Assert-ManagedRole $SourceRoot 'Source'; Assert-ManagedRole $Target 'Target'; Assert-ManagedRole $StateRoot 'State'
     $paths=@($SourceRoot,$Target,$StateRoot) | ForEach-Object { [IO.Path]::GetFullPath($_).TrimEnd('\') }
     for($i=0;$i -lt $paths.Count;$i++){for($j=$i+1;$j -lt $paths.Count;$j++){if($paths[$i] -eq $paths[$j] -or $paths[$i].StartsWith($paths[$j]+'\',[StringComparison]::OrdinalIgnoreCase) -or $paths[$j].StartsWith($paths[$i]+'\',[StringComparison]::OrdinalIgnoreCase)){throw 'Source, target, and state paths must not overlap.'}}}
     $null=Test-ComponentManifest $Manifest $SourceRoot
@@ -403,7 +460,7 @@ function Remove-Managed($Manifest,[string]$SourceRoot,[string]$Target,[string]$S
     } -Target $Target
 }
 function Recover-Managed($Manifest,[string]$SourceRoot,[string]$Target,[string]$StateRoot) {
-    Assert-FixturePath $SourceRoot; Assert-FixturePath $Target; Assert-FixturePath $StateRoot
+    Assert-ManagedRole $SourceRoot 'Source'; Assert-ManagedRole $Target 'Target'; Assert-ManagedRole $StateRoot 'State'
     $paths=@($SourceRoot,$Target,$StateRoot) | ForEach-Object { [IO.Path]::GetFullPath($_).TrimEnd('\') }
     for($i=0;$i -lt $paths.Count;$i++){for($k=$i+1;$k -lt $paths.Count;$k++){if($paths[$i] -eq $paths[$k] -or $paths[$i].StartsWith($paths[$k]+'\',[StringComparison]::OrdinalIgnoreCase) -or $paths[$k].StartsWith($paths[$i]+'\',[StringComparison]::OrdinalIgnoreCase)){throw 'Source, target, and state paths must not overlap.'}}}
     Invoke-WithLock $StateRoot {
@@ -414,7 +471,7 @@ function Recover-Managed($Manifest,[string]$SourceRoot,[string]$Target,[string]$
         }
         $journal=Join-Path $StateRoot 'journal.json'; Assert-NoLinks $journal
         if (-not (Test-Path -LiteralPath $journal -PathType Leaf)) {
-            $backupRoot=Join-Path $StateRoot 'Backups'; Assert-NoLinks $backupRoot
+            $backupRoot=Get-ManagedBackupRoot $StateRoot; Assert-NoLinks $backupRoot
             foreach($dir in @(Get-ChildItem -LiteralPath $backupRoot -Directory -ErrorAction SilentlyContinue)) { if (-not (Test-Path -LiteralPath (Join-Path $dir.FullName 'backup-complete.json') -PathType Leaf)) { throw "Incomplete backup requires manual inspection; preserve: $($dir.FullName)" } }
             return 'no transaction'
         }
@@ -422,7 +479,7 @@ function Recover-Managed($Manifest,[string]$SourceRoot,[string]$Target,[string]$
         if ($j.schema -ne 1 -or $j.id -notmatch '^[0-9a-f]{32}$' -or $j.operation -notin @('install','remove','restore') -or $j.target -ne [IO.Path]::GetFullPath($Target) -or $j.manifest -ne (Get-ManifestIdentity $Manifest) -or @($j.files).Count -ne @($Manifest.files).Count) { throw 'Invalid recovery journal identity.' }
         if ($j.operation -eq 'restore') {
             if ($j.backup -notmatch '^\d{8}-\d{6}-\d{3}-[0-9a-f]{32}$') { throw 'Invalid recovery backup name.' }
-            $restoreBackup=Resolve-ManagedPath (Join-Path $StateRoot 'Backups') $j.backup
+            $restoreBackup=Resolve-ManagedPath (Get-ManagedBackupRoot $StateRoot) $j.backup
             if (-not (Test-CompleteBackup $restoreBackup $Manifest $Target)) { throw 'Recovery backup incomplete.' }
             $temporary=@(Get-ChildItem -LiteralPath $Target -Recurse -File -Force -Filter ('.modmanager-'+$j.id+'-*.tmp') -ErrorAction Stop | ForEach-Object { Assert-NoLinks $_.FullName; $_.FullName })
             throw "Interrupted restore requires manual inspection. Preserve journal: $journal ; backup: $restoreBackup ; target: $Target ; transaction temporary files: $($temporary -join ', '). Copy these paths before comparing hashes; do not overwrite or delete unresolved files."
@@ -430,7 +487,7 @@ function Recover-Managed($Manifest,[string]$SourceRoot,[string]$Target,[string]$
         $snapshot=$null; $backupRecord=$null
         if ($j.operation -eq 'remove') {
             if ($j.backup -notmatch '^\d{8}-\d{6}-\d{3}-[0-9a-f]{32}$') { throw 'Invalid recovery backup name.' }
-            $snapshot=Resolve-ManagedPath (Join-Path $StateRoot 'Backups') $j.backup
+            $snapshot=Resolve-ManagedPath (Get-ManagedBackupRoot $StateRoot) $j.backup
             if (-not (Test-CompleteBackup $snapshot $Manifest $Target)) { throw 'Recovery backup incomplete.' }
             $backupRecord=Get-Content -LiteralPath (Join-Path $snapshot 'backup-complete.json') -Raw | ConvertFrom-Json
         }
@@ -443,7 +500,7 @@ function Recover-Managed($Manifest,[string]$SourceRoot,[string]$Target,[string]$
             } elseif (-not (Test-Mutable $f) -and $entry[0].hash -ne $f.hash) { throw 'Recovery journal and manifest disagree.' }
             elseif (Test-Mutable $f) {
                 $trusted=@($f.hash)
-                $backupRoot=Join-Path $StateRoot 'Backups'; Assert-NoLinks $backupRoot
+                $backupRoot=Get-ManagedBackupRoot $StateRoot; Assert-NoLinks $backupRoot
                 foreach($dir in @(Get-ChildItem -LiteralPath $backupRoot -Directory -ErrorAction SilentlyContinue)) {
                     if (Test-CompleteBackup $dir.FullName $Manifest $Target) { $p=Resolve-ManagedPath $dir.FullName $f.destination; if (Test-Path -LiteralPath $p -PathType Leaf) { $trusted+=Get-Hash $p } }
                 }
@@ -484,4 +541,173 @@ function Recover-Managed($Manifest,[string]$SourceRoot,[string]$Target,[string]$
         return 'recovered'
     } -Target $Target
 }
-Export-ModuleMember -Function Assert-NoLinks,Resolve-ManagedPath,Convert-InventoryProfile,Test-ComponentManifest,Test-Deployment,Install-Managed,Remove-Managed,Backup-Managed,Get-ManagedBackupStatus,Restore-Managed,Backup-FixtureSaves,Recover-Managed,Invoke-WithLock
+
+# Actual-game operations use the same engine, with exact paths and a fail-closed
+# reviewed policy. No caller-supplied target or force flag can enter this scope.
+function Assert-NoGameProcessNames([string[]]$Names) {
+    $running=@($Names | Where-Object { $_ -match '(?i)^(GTA5|PlayGTAV|GTAVLauncher|Rockstar|SocialClub)' })
+    if ($running.Count) { throw "BLOCKED: close game and launcher processes: $($running -join ', ')" }
+}
+function Assert-ClosedGame {
+    $names=@(Get-Process -ErrorAction Stop | Select-Object -ExpandProperty ProcessName)
+    Assert-NoGameProcessNames $names
+}
+function Assert-ReviewedDeploymentPolicy($policy,[string]$Action,[bool]$AuthorizeDeployment) {
+    if ($policy.schema -ne 1 -or $policy.approved -isnot [bool] -or !$policy.approved -or !$policy.securityEvidence -or !$policy.compatibilityEvidence -or !$policy.componentEvidence -or $policy.gameVersion -ne '1.0.1013.20' -or $policy.executableSha256 -notmatch '^[0-9a-fA-F]{64}$' -or $policy.inventorySha256 -notmatch '^[0-9a-fA-F]{64}$' -or $policy.profileSha256 -notmatch '^[0-9a-fA-F]{64}$' -or $policy.signerThumbprint -notmatch '^[0-9a-fA-F]{40,64}$') { throw 'BLOCKED: independent security, authenticity and exact-build compatibility review is incomplete.' }
+    if ($Action -notin @('Status','Verify') -and !$AuthorizeDeployment) { throw 'BLOCKED: explicit deployment authorization is required.' }
+}
+function Get-ActualSaveProfile([string]$StateRoot) {
+    $record=Join-Path $StateRoot 'verified-save-profile.json'; Assert-NoLinks $record
+    if (!(Test-Path -LiteralPath $record -PathType Leaf)) { throw 'BLOCKED: GTA V Enhanced save location has not been verified on this machine.' }
+    $p=Get-Content -LiteralPath $record -Raw | ConvertFrom-Json
+    if ($p.schema -ne 1 -or $p.edition -ne 'Enhanced' -or !$p.evidence -or ![IO.Path]::IsPathFullyQualified([string]$p.path)) { throw 'BLOCKED: invalid verified save profile record.' }
+    $save=[IO.Path]::GetFullPath([string]$p.path).TrimEnd('\')
+    if ($save -eq [IO.Path]::GetPathRoot($save).TrimEnd('\')) { throw 'BLOCKED: save profile cannot be a drive root.' }
+    foreach($root in @($script:ActualRoot,$script:ActualTarget)) {
+        if ($save -eq $root -or $save.StartsWith($root+'\',[StringComparison]::OrdinalIgnoreCase) -or $root.StartsWith($save+'\',[StringComparison]::OrdinalIgnoreCase)) { throw 'BLOCKED: save profile overlaps game or manager.' }
+    }
+    Assert-NoLinks $save
+    if (!(Test-Path -LiteralPath $save -PathType Container)) { throw 'BLOCKED: verified save directory is unavailable.' }
+    return $save
+}
+function Get-ActualSaveEntries([string]$Save) {
+    $files=@(Get-ChildItem -LiteralPath $Save -File -Force -ErrorAction Stop | Where-Object { $_.Name -match '^SGTA5[0-9]{4}(\.bak)?$' })
+    if (!@($files | Where-Object { $_.Name -match '^SGTA5[0-9]{4}$' }).Count) { throw 'BLOCKED: no recognized Story Mode saves in the configured profile.' }
+    foreach($f in $files) { Assert-NoLinks $f.FullName; [pscustomobject]@{name=$f.Name;sha256=(Get-Hash $f.FullName)} }
+}
+function Backup-ActualSaves([string]$StateRoot,[switch]$WhatIf) {
+    $save=Get-ActualSaveProfile $StateRoot
+    Assert-ClosedGame
+    $entries=@(Get-ActualSaveEntries $save)
+    $base=Join-Path $script:ActualRoot 'Backups\Game Saves'; Assert-NoLinks $base
+    if ($WhatIf) { return "Would copy $($entries.Count) saves from verified profile: $save" }
+    $dest=Join-Path $base ((Get-Date -Format 'yyyyMMdd-HHmmss-fff')+'-'+[guid]::NewGuid().ToString('N'))
+    Assert-NoLinks $dest; New-Item -ItemType Directory -Path $dest | Out-Null
+    foreach($e in $entries) {
+        Assert-ClosedGame
+        $from=Resolve-ManagedPath $save $e.name
+        Copy-VerifiedReplacement $from (Resolve-ManagedPath $dest $e.name) $e.sha256 $false
+        if ((Get-Hash $from) -ne $e.sha256) { throw "Save changed during backup: $from" }
+    }
+    $after=@(Get-ActualSaveEntries $save)
+    if ($after.Count -ne $entries.Count) { throw 'Save set changed during backup.' }
+    foreach($e in $entries) { if (@($after | Where-Object { $_.name -eq $e.name -and $_.sha256 -eq $e.sha256 }).Count -ne 1) { throw 'Save set changed during backup.' } }
+    $pending=Join-Path $dest 'backup-pending.json'
+    @{schema=1;kind='enhanced-story-mode';source=$save;files=$entries} | ConvertTo-Json -Depth 6 | Set-Content -LiteralPath $pending -Encoding utf8
+    Move-Item -LiteralPath $pending -Destination (Join-Path $dest 'backup-complete.json')
+    return $dest
+}
+function Assert-CurrentSaveBackup([string]$StateRoot) {
+    $save=Get-ActualSaveProfile $StateRoot; $entries=@(Get-ActualSaveEntries $save)
+    $base=Join-Path $script:ActualRoot 'Backups\Game Saves'; Assert-NoLinks $base
+    foreach($dir in @(Get-ChildItem -LiteralPath $base -Directory -ErrorAction SilentlyContinue)) {
+        Assert-NoLinks $dir.FullName
+        $index=Join-Path $dir.FullName 'backup-complete.json'; Assert-NoLinks $index
+        if (!(Test-Path -LiteralPath $index -PathType Leaf)) { continue }
+        try {
+            $record=Get-Content -LiteralPath $index -Raw | ConvertFrom-Json
+            if ($record.schema -ne 1 -or $record.kind -ne 'enhanced-story-mode' -or $record.source -ne $save -or @($record.files).Count -ne $entries.Count) { continue }
+            $matches=$true
+            foreach($e in $entries) {
+                $p=Resolve-ManagedPath $dir.FullName $e.name
+                if (@($record.files | Where-Object { $_.name -eq $e.name -and $_.sha256 -eq $e.sha256 }).Count -ne 1 -or !(Test-Path -LiteralPath $p -PathType Leaf) -or (Get-Hash $p) -ne $e.sha256) { $matches=$false; break }
+            }
+            if ($matches) { return }
+        } catch { continue }
+    }
+    throw 'BLOCKED: no verified backup matches current Story Mode saves.'
+}
+function Assert-ActualSafety($Context) {
+    foreach($role in @('Source','Target','State','Backups')) { Assert-NoLinks $Context[$role] }
+    if ((Get-Hash $Context.PolicyPath) -ne $Context.PolicyHash -or (Get-Hash $Context.InventoryPath) -ne $Context.Policy.inventorySha256 -or (Get-Hash $Context.ProfilePath) -ne $Context.Policy.profileSha256) { throw 'BLOCKED: reviewed deployment inputs changed.' }
+    Assert-ClosedGame
+    $exe=Join-Path $Context.Target 'GTA5_Enhanced.exe'; Assert-NoLinks $exe
+    $sig=Get-AuthenticodeSignature -LiteralPath $exe
+    if ($sig.Status -ne 'Valid' -or !$sig.SignerCertificate -or $sig.SignerCertificate.Thumbprint -ne $Context.Policy.signerThumbprint -or (Get-Item -LiteralPath $exe).VersionInfo.FileVersion -ne $Context.Policy.gameVersion -or (Get-Hash $exe) -ne $Context.Policy.executableSha256) { throw 'BLOCKED: game version, signer or reviewed executable hash mismatch.' }
+    foreach($file in @(Get-ChildItem -LiteralPath $Context.Target -File -Force | Where-Object { $_.Name -match '(?i)\.asi$|^scripthook|^(dsound|version|dinput8|xinput1_4|socialclub|rune64)\.dll$' })) {
+        Assert-NoLinks $file.FullName
+        if (@($Context.Manifest.files | Where-Object { $_.destination -eq $file.Name }).Count) { continue } # engine handles ownership and collisions
+        $hash=Get-Hash $file.FullName
+        $review=@($Context.Policy.reviewedExistingFiles | Where-Object { $_.name -eq $file.Name -and $_.sha256 -eq $hash })
+        if ($file.Name -ieq 'RUNE64.dll' -or $review.Count -ne 1 -or (Get-AuthenticodeSignature -LiteralPath $file.FullName).Status -ne 'Valid') { throw "BLOCKED: unresolved executable/proxy candidate: $($file.FullName)" }
+    }
+    $required=[long]0
+    foreach($f in $Context.Manifest.files) {
+        $p=Resolve-ManagedPath $Context.Source $f.source
+        if (!(Test-Path -LiteralPath $p -PathType Leaf) -or (Get-Hash $p) -ne $f.hash) { throw "BLOCKED: reviewed component changed: $p" }
+        $required+=(Get-Item -LiteralPath $p).Length
+    }
+    foreach($root in @($Context.Target,$Context.State,$Context.Backups)) {
+        if ([IO.DriveInfo]::new([IO.Path]::GetPathRoot($root)).AvailableFreeSpace -lt (3*$required+256MB)) { throw "BLOCKED: insufficient free space at $root" }
+    }
+    if ($Context.Action -in @('Install','Enable') -and $Context.Profile -ne 'Vanilla') { Assert-CurrentSaveBackup $Context.State }
+}
+function Invoke-ManagedRoute($Manifest,[string]$SourceRoot,[string]$Target,[string]$StateRoot,[string]$Action,[string]$Profile='Rampage',[string]$BackupPath,[int]$BackupChoice=0,[switch]$Replace,[switch]$WhatIf) {
+    Assert-ManagedRole $SourceRoot 'Source'; Assert-ManagedRole $Target 'Target'; Assert-ManagedRole $StateRoot 'State'
+    switch ($Action) {
+        { $_ -in 'Status','Verify' } {
+            $null=Test-ComponentManifest $Manifest $SourceRoot
+            $active=Test-Deployment $Manifest $Target $StateRoot
+            $backup=Get-ManagedBackupStatus $Manifest $Target $StateRoot
+            if ($Action -eq 'Verify' -and $backup.InvalidCount) { throw 'Incomplete or invalid backups detected.' }
+            "Managed state: $active; verified backups: $($backup.ValidCount); invalid backups: $($backup.InvalidCount); latest valid: $($backup.Latest)"
+        }
+        { $_ -in 'Install','Enable' } {
+            if ($Profile -eq 'Vanilla') { Remove-Managed $Manifest $SourceRoot $Target $StateRoot -WhatIf:$WhatIf }
+            else { Install-Managed $Manifest $SourceRoot $Target $StateRoot -WhatIf:$WhatIf }
+        }
+        { $_ -in 'Disable','Uninstall' } { Remove-Managed $Manifest $SourceRoot $Target $StateRoot -WhatIf:$WhatIf }
+        'Backup' { Backup-Managed $Manifest $SourceRoot $Target $StateRoot -WhatIf:$WhatIf }
+        'Restore' {
+            if (!$BackupPath) {
+                $available=Get-ManagedBackupStatus $Manifest $Target $StateRoot
+                if (!$available.ValidCount) { throw 'No verified backups are available.' }
+                for($i=0;$i -lt $available.ValidCount;$i++){ Write-Host ("{0}. {1}" -f ($i+1),$available.ValidPaths[$i]) }
+                if (!$BackupChoice) { $answer=Read-Host 'Select a verified backup by number'; if (![int]::TryParse($answer,[ref]$BackupChoice)) { throw 'Invalid backup selection.' } }
+                if ($BackupChoice -lt 1 -or $BackupChoice -gt $available.ValidCount) { throw 'Invalid backup selection.' }
+                $BackupPath=$available.ValidPaths[$BackupChoice-1]
+            }
+            Restore-Managed $Manifest $SourceRoot $Target $StateRoot -BackupPath $BackupPath -Replace:$Replace -WhatIf:$WhatIf
+        }
+        'Recover' { if ($WhatIf) { 'Would inspect and recover the transaction.' } else { Recover-Managed $Manifest $SourceRoot $Target $StateRoot } }
+        default { throw "Unsupported managed action: $Action" }
+    }
+}
+function Invoke-ActualGameAction([string]$Action,[string]$Profile='Rampage',[string]$BackupPath,[int]$BackupChoice=0,[switch]$Replace,[switch]$AuthorizeDeployment,[switch]$WhatIf) {
+    if ($Action -notin @('Status','Verify','Install','Enable','Disable','Backup','Restore','BackupGameSaves','Recover','Uninstall') -or $Profile -notin @('Vanilla','Rampage')) { throw 'BLOCKED: unsupported action or profile.' }
+    $root=[IO.Path]::GetFullPath((Split-Path -Parent $PSScriptRoot)).TrimEnd('\')
+    if ($root -ine $script:ActualRoot) {
+        if ($Action -eq 'BackupGameSaves') { throw 'BLOCKED: GTA V Enhanced save location has not been verified on this machine.' }
+        throw 'BLOCKED: actual operations require the exact operational manager location.'
+    }
+    Assert-NoLinks $root
+    $state=Join-Path $root 'State'; Assert-NoLinks $state
+    if ($Action -eq 'BackupGameSaves') { return (Backup-ActualSaves $state -WhatIf:$WhatIf) }
+    $policyPath=Join-Path $root 'Manifests\DeploymentApproval.json'; Assert-NoLinks $policyPath
+    if (!(Test-Path -LiteralPath $policyPath -PathType Leaf)) { throw 'BLOCKED: deployment review record missing.' }
+    $policy=Get-Content -LiteralPath $policyPath -Raw | ConvertFrom-Json
+    Assert-ReviewedDeploymentPolicy $policy $Action ([bool]$AuthorizeDeployment)
+    $inventoryPath=Join-Path $root 'Manifests\Components.json'; $profilePath=Join-Path $root 'Profiles\Rampage.json'
+    Assert-NoLinks $inventoryPath; Assert-NoLinks $profilePath
+    if ((Get-Hash $inventoryPath) -ne $policy.inventorySha256 -or (Get-Hash $profilePath) -ne $policy.profileSha256) { throw 'BLOCKED: inventory or profile is not the reviewed revision.' }
+    $manifest=Convert-InventoryProfile (Get-Content -LiteralPath $inventoryPath -Raw | ConvertFrom-Json) (Get-Content -LiteralPath $profilePath -Raw | ConvertFrom-Json)
+    foreach($f in $manifest.files) {
+        if (!$f.source.StartsWith('Components\',[StringComparison]::OrdinalIgnoreCase)) { throw 'BLOCKED: source outside component inventory.' }
+        $f.source=$f.source.Substring('Components\'.Length)
+        $allowedRoot=@('dinput8.dll','ScriptHookV.dll','xinput1_4.dll','Rampage.asi','DirectStorageFix.asi')
+        $allowedPlugin=@('RampageFiles\Plugins\fmod.dll','RampageFiles\Plugins\fmodstudio.dll')
+        $isData=$f.destination -match '^RampageFiles\\(Hotkeys\.json|Settings\.json|Favourite Vehicles\\VehicleData\.json|IPLS\\ExampleSet\.xml|Language\\Example\.xml|Lists\\(AddonVehicles\.txt|ClothingDb\.xml|ClothingPropsDb\.xml|IPLList\.xml|ObjectList\.txt|PedAnimList\.txt|Scenarios\.txt)|Textures\\(Animated|Textures)\.ytd)$'
+        if ($f.destination -notin $allowedRoot -and $f.destination -notin $allowedPlugin -and !$isData) { throw "BLOCKED: destination outside reviewed mod scope: $($f.destination)" }
+        if ($f.mutable -and (!$isData -or [IO.Path]::GetExtension($f.destination) -notin @('.json','.xml','.ini','.txt'))) { throw 'BLOCKED: non-data component cannot be mutable.' }
+    }
+    $allowedDirs=@('RampageFiles\Logs','RampageFiles\Map Mods\AutoLoad','RampageFiles\Saved Loadouts','RampageFiles\Saved Outfits','RampageFiles\Saved Teleports','RampageFiles\Saved Vehicles','RampageFiles\Sounds','RampageFiles\Spooner\INI','RampageFiles\Spooner\JSON','RampageFiles\Spooner\XML')
+    foreach($dir in @(Get-ManifestDirectories $manifest)) { if ($dir -notin $allowedDirs) { throw "BLOCKED: unexpected directory: $dir" } }
+    $context=@{Source=(Join-Path $root 'Components');Target=$script:ActualTarget;State=$state;Backups=(Join-Path $root 'Backups\Managed');Policy=$policy;PolicyPath=$policyPath;PolicyHash=(Get-Hash $policyPath);InventoryPath=$inventoryPath;ProfilePath=$profilePath;Manifest=$manifest;Action=$Action;Profile=$Profile}
+    Assert-ActualSafety $context
+    $script:ActualContext=$context
+    try {
+        Invoke-ManagedRoute $manifest $context.Source $context.Target $context.State $Action $Profile -BackupPath $BackupPath -BackupChoice $BackupChoice -Replace:$Replace -WhatIf:$WhatIf
+    } finally { $script:ActualContext=$null }
+}
+
+Export-ModuleMember -Function Assert-NoLinks,Resolve-ManagedPath,Convert-InventoryProfile,Test-ComponentManifest,Test-Deployment,Install-Managed,Remove-Managed,Backup-Managed,Get-ManagedBackupStatus,Restore-Managed,Backup-FixtureSaves,Recover-Managed,Invoke-WithLock,Invoke-ManagedRoute,Invoke-ActualGameAction

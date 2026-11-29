@@ -17,3 +17,6 @@ Quarantine/
 *.bak
 .env
 .env.*
+
+# Actual deployment state and private local save profile
+State/
