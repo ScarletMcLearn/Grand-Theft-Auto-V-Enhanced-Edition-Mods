@@ -47,7 +47,21 @@ function Test-CompleteBackup([string]$Snapshot,$Manifest,[string]$Target) {
         if (-not (Test-Path -LiteralPath $file -PathType Leaf) -or (Get-Hash $file) -ne $item.hash) { throw "Corrupted backup: $file" }
     }
     foreach($f in $Manifest.files) { if (-not $seen.Contains([string]$f.destination)) { throw "Incomplete backup manifest: $Snapshot" } }
+    foreach($file in Get-ChildItem -LiteralPath $Snapshot -Recurse -File -Force) {
+        Assert-NoLinks $file.FullName
+        $relative=[IO.Path]::GetRelativePath($Snapshot,$file.FullName)
+        if ($relative -ne 'backup-complete.json' -and -not $seen.Contains($relative)) { throw "Unexpected backup file: $relative" }
+    }
     return $true
+}
+function Write-NewJournal([string]$StateRoot,$Record) {
+    $path=Join-Path $StateRoot 'journal.json'; $temp=Join-Path $StateRoot 'journal.pending.json'
+    Assert-NoLinks $path; Assert-NoLinks $temp
+    if ((Test-Path -LiteralPath $path) -or (Test-Path -LiteralPath $temp)) { throw 'Existing transaction journal requires manual review.' }
+    $json=ConvertTo-Json -InputObject $Record -Depth 10
+    $file=[IO.File]::Open($temp,[IO.FileMode]::CreateNew,[IO.FileAccess]::Write,[IO.FileShare]::None)
+    try { $bytes=[Text.Encoding]::UTF8.GetBytes($json); $file.Write($bytes,0,$bytes.Length); $file.Flush($true) } finally { $file.Dispose() }
+    Move-Item -LiteralPath $temp -Destination $path
 }
 function Convert-InventoryProfile($Inventory,$Profile) {
     if ($Inventory.schema -ne 1 -or $Profile.schema -ne 1 -or !$Profile.name -or $null -eq $Profile.components) { throw 'Invalid inventory or profile schema.' }
@@ -124,27 +138,33 @@ function Install-Managed($Manifest,[string]$SourceRoot,[string]$Target,[string]$
         $null=Test-ComponentManifest $Manifest $SourceRoot
         if (Get-State $StateRoot) { throw 'Deployment changed during preparation.' }
         foreach ($f in $Manifest.files) { if (Test-Path -LiteralPath (Resolve-ManagedPath $Target $f.destination)) { throw 'Destination collision during preparation.' } }
+        $plan=@(foreach ($f in $Manifest.files) {
+            $src=Resolve-ManagedPath $SourceRoot $f.source
+            if (Test-Mutable $f) {
+                if ([IO.Path]::GetExtension($f.destination) -notin @('.json','.xml','.ini','.txt')) { throw "Unsafe mutable file type: $($f.destination)" }
+                $backupRoot=Join-Path $StateRoot 'Backups'; Assert-NoLinks $backupRoot
+                $candidates=@(Get-ChildItem -LiteralPath $backupRoot -Directory -ErrorAction SilentlyContinue | Sort-Object Name -Descending)
+                $latest=$null
+                foreach($candidate in $candidates) { if (Test-CompleteBackup $candidate.FullName $Manifest $Target) { $latest=$candidate; break }; throw "Incomplete newer backup requires manual review: $($candidate.FullName)" }
+                if ($latest) { $saved=Resolve-ManagedPath $latest.FullName $f.destination; if (Test-Path -LiteralPath $saved -PathType Leaf) { $src=$saved } }
+            }
+            $actualHash=Get-Hash $src
+            if (-not (Test-Mutable $f) -and $actualHash -ne $f.hash) { throw "Immutable source changed: $src" }
+            [pscustomobject]@{destination=$f.destination;source=$src;hash=$actualHash}
+        })
         $journal=Join-Path $StateRoot 'journal.json'
-        @{operation='install';files=@($Manifest.files | ForEach-Object { @{destination=$_.destination;hash=$_.hash} })} | ConvertTo-Json -Depth 8 | Set-Content -LiteralPath $journal -Encoding UTF8
+        $record=@{schema=1;id=[guid]::NewGuid().ToString('N');operation='install';target=[IO.Path]::GetFullPath($Target);manifest=(Get-ManifestIdentity $Manifest);files=@($plan | ForEach-Object { @{destination=$_.destination;hash=$_.hash} })}
+        Write-NewJournal $StateRoot $record
         $created=[Collections.Generic.List[string]]::new()
         $committed=$false
         try {
-            foreach ($f in $Manifest.files) {
-                $src=Resolve-ManagedPath $SourceRoot $f.source; $dst=Resolve-ManagedPath $Target $f.destination
-                if (Test-Mutable $f) {
-                    if ([IO.Path]::GetExtension($f.destination) -notin @('.json','.xml','.ini','.txt')) { throw "Unsafe mutable file type: $($f.destination)" }
-                    $backupRoot=Join-Path $StateRoot 'Backups'; Assert-NoLinks $backupRoot
-                    $candidates=@(Get-ChildItem -LiteralPath $backupRoot -Directory -ErrorAction SilentlyContinue | Sort-Object Name -Descending)
-                    $latest=$null
-                    foreach($candidate in $candidates) { if (Test-CompleteBackup $candidate.FullName $Manifest $Target) { $latest=$candidate; break }; throw "Incomplete newer backup requires manual review: $($candidate.FullName)" }
-                    if (-not $latest -and $candidates.Count) { throw 'No complete backup available; manual review required.' }
-                    if ($latest) { $saved=Resolve-ManagedPath $latest.FullName $f.destination; if (Test-Path -LiteralPath $saved -PathType Leaf) { $src=$saved } }
-                }
+            foreach ($f in $plan) {
+                $src=$f.source; Assert-NoLinks $src; $dst=Resolve-ManagedPath $Target $f.destination
                 New-Item -ItemType Directory -Path (Split-Path -Parent $dst) -Force | Out-Null
                 $out = [IO.File]::Open($dst,[IO.FileMode]::CreateNew,[IO.FileAccess]::Write,[IO.FileShare]::None)
                 $created.Add($dst)
                 try { $inputStream = [IO.File]::OpenRead($src); try { $inputStream.CopyTo($out); $out.Flush($true) } finally { $inputStream.Dispose() } } finally { $out.Dispose() }
-                if ((Get-Hash $dst) -ne (Get-Hash $src)) { throw "Copy verification failed: $dst" }
+                if ((Get-Hash $dst) -ne $f.hash) { throw "Copy verification failed: $dst" }
             }
             $ledger=Join-Path $StateRoot 'deployment.json'
             $temporary=Join-Path $StateRoot 'deployment.pending.json'
@@ -210,7 +230,11 @@ function Remove-Managed($Manifest,[string]$SourceRoot,[string]$Target,[string]$S
         $backupRecord | ConvertTo-Json -Depth 8 | Set-Content -LiteralPath $pending -Encoding UTF8
         Move-Item -LiteralPath $pending -Destination $complete
         if (-not (Test-CompleteBackup $snapshot $Manifest $Target)) { throw 'Backup did not complete.' }
+        $journal=Join-Path $StateRoot 'journal.json'
+        $record=@{schema=1;id=[guid]::NewGuid().ToString('N');operation='remove';target=[IO.Path]::GetFullPath($Target);manifest=(Get-ManifestIdentity $Manifest);backup=(Split-Path -Leaf $snapshot);files=@($Manifest.files | ForEach-Object { @{destination=$_.destination;hash=(Get-Hash (Resolve-ManagedPath $snapshot $_.destination))} })}
+        Write-NewJournal $StateRoot $record
         $removed=[Collections.Generic.List[string]]::new()
+        $committed=$false
         try {
             foreach ($f in $Manifest.files) {
                 $p=Resolve-ManagedPath $Target $f.destination
@@ -219,15 +243,74 @@ function Remove-Managed($Manifest,[string]$SourceRoot,[string]$Target,[string]$S
                 Remove-Item -LiteralPath $p -Force; $removed.Add($f.destination)
             }
             Remove-Item -LiteralPath (Join-Path $StateRoot 'deployment.json') -Force
+            $committed=$true
+            Remove-Item -LiteralPath $journal -Force
         } catch {
-            foreach ($relative in $removed) {
-                $p=Resolve-ManagedPath $Target $relative
-                if (Test-Path -LiteralPath $p) { throw "Rollback refused to overwrite: $p" }
-                Copy-Item -LiteralPath (Resolve-ManagedPath $snapshot $relative) -Destination $p
+            if (-not $committed) {
+                foreach ($relative in $removed) {
+                    $p=Resolve-ManagedPath $Target $relative
+                    if (Test-Path -LiteralPath $p) { throw "Rollback refused to overwrite: $p" }
+                    Copy-Item -LiteralPath (Resolve-ManagedPath $snapshot $relative) -Destination $p
+                }
+                Remove-Item -LiteralPath $journal -Force
             }
             throw
         }
         'disabled'
     } -Target $Target
 }
-Export-ModuleMember -Function Assert-NoLinks,Resolve-ManagedPath,Convert-InventoryProfile,Test-ComponentManifest,Test-Deployment,Install-Managed,Remove-Managed,Invoke-WithLock
+function Recover-Managed($Manifest,[string]$SourceRoot,[string]$Target,[string]$StateRoot) {
+    Assert-FixturePath $SourceRoot; Assert-FixturePath $Target; Assert-FixturePath $StateRoot
+    Invoke-WithLock $StateRoot {
+        $null=Test-ComponentManifest $Manifest $SourceRoot
+        $journal=Join-Path $StateRoot 'journal.json'; Assert-NoLinks $journal
+        if (-not (Test-Path -LiteralPath $journal -PathType Leaf)) { return 'no transaction' }
+        try { $j=Get-Content -LiteralPath $journal -Raw | ConvertFrom-Json } catch { throw 'Invalid recovery journal.' }
+        if ($j.schema -ne 1 -or $j.id -notmatch '^[0-9a-f]{32}$' -or $j.operation -notin @('install','remove') -or $j.target -ne [IO.Path]::GetFullPath($Target) -or $j.manifest -ne (Get-ManifestIdentity $Manifest) -or @($j.files).Count -ne @($Manifest.files).Count) { throw 'Invalid recovery journal identity.' }
+        $snapshot=$null; $backupRecord=$null
+        if ($j.operation -eq 'remove') {
+            if ($j.backup -notmatch '^\d{8}-\d{6}-\d{3}-[0-9a-f]{32}$') { throw 'Invalid recovery backup name.' }
+            $snapshot=Resolve-ManagedPath (Join-Path $StateRoot 'Backups') $j.backup
+            if (-not (Test-CompleteBackup $snapshot $Manifest $Target)) { throw 'Recovery backup incomplete.' }
+            $backupRecord=Get-Content -LiteralPath (Join-Path $snapshot 'backup-complete.json') -Raw | ConvertFrom-Json
+        }
+        foreach($f in $Manifest.files) {
+            $entry=@($j.files | Where-Object { $_.destination -eq $f.destination })
+            if ($entry.Count -ne 1 -or $entry[0].hash -notmatch '^[a-fA-F0-9]{64}$') { throw 'Invalid recovery journal entries.' }
+            if ($j.operation -eq 'remove') {
+                $backupEntry=@($backupRecord.files | Where-Object { $_.path -eq $f.destination })
+                if ($backupEntry.Count -ne 1 -or $backupEntry[0].hash -ne $entry[0].hash) { throw 'Recovery journal and backup disagree.' }
+            } elseif (-not (Test-Mutable $f) -and $entry[0].hash -ne $f.hash) { throw 'Recovery journal and manifest disagree.' }
+            elseif (Test-Mutable $f) {
+                $trusted=@($f.hash)
+                $backupRoot=Join-Path $StateRoot 'Backups'; Assert-NoLinks $backupRoot
+                foreach($dir in @(Get-ChildItem -LiteralPath $backupRoot -Directory -ErrorAction SilentlyContinue)) {
+                    if (Test-CompleteBackup $dir.FullName $Manifest $Target) { $p=Resolve-ManagedPath $dir.FullName $f.destination; if (Test-Path -LiteralPath $p -PathType Leaf) { $trusted+=Get-Hash $p } }
+                }
+                if ($entry[0].hash -notin $trusted) { throw 'Recovery mutable hash is not backed by a verified source.' }
+            }
+        }
+        $state=Get-State $StateRoot
+        if ($state) {
+            if (-not $state.PSObject.Properties['schema'] -or -not $state.PSObject.Properties['files'] -or $state.schema -ne 1 -or @($state.files).Count -ne @($Manifest.files).Count) { throw 'Invalid recovery deployment ledger.' }
+            foreach($f in $Manifest.files) { $entry=@($state.files | Where-Object { $_.destination -eq $f.destination }); if ($entry.Count -ne 1 -or $entry[0].hash -ne $f.hash) { throw 'Invalid recovery deployment ledger.' } }
+        }
+        # Check every path before changing any: never replace unexpected content.
+        foreach($f in $Manifest.files) {
+            $p=Resolve-ManagedPath $Target $f.destination
+            $expected=@($j.files | Where-Object { $_.destination -eq $f.destination })[0].hash
+            if (Test-Path -LiteralPath $p) {
+                if (-not (Test-Path -LiteralPath $p -PathType Leaf) -or (Get-Hash $p) -ne $expected) { throw "Recovery conflict; preserve and inspect: $p" }
+                if ($j.operation -eq 'remove' -and -not $state) { throw "Recovery conflict after removal commit: $p" }
+            } elseif ($j.operation -eq 'install' -and $state) { throw "Recovery conflict; committed file missing: $p" }
+        }
+        if ($j.operation -eq 'install' -and -not $state) {
+            foreach($f in $Manifest.files) { $p=Resolve-ManagedPath $Target $f.destination; if (Test-Path -LiteralPath $p) { Remove-Item -LiteralPath $p -Force } }
+        } elseif ($j.operation -eq 'remove' -and $state) {
+            foreach($f in $Manifest.files) { $p=Resolve-ManagedPath $Target $f.destination; if (-not (Test-Path -LiteralPath $p)) { New-Item -ItemType Directory -Path (Split-Path -Parent $p) -Force | Out-Null; Copy-Item -LiteralPath (Resolve-ManagedPath $snapshot $f.destination) -Destination $p } }
+        }
+        Remove-Item -LiteralPath $journal -Force
+        return 'recovered'
+    } -Target $Target
+}
+Export-ModuleMember -Function Assert-NoLinks,Resolve-ManagedPath,Convert-InventoryProfile,Test-ComponentManifest,Test-Deployment,Install-Managed,Remove-Managed,Recover-Managed,Invoke-WithLock
