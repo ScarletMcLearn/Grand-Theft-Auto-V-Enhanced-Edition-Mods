@@ -27,6 +27,25 @@ function Resolve-ManagedPath([string]$Root,[string]$Relative) {
     return $p
 }
 function Get-Hash([string]$Path) { (Get-FileHash -LiteralPath $Path -Algorithm SHA256).Hash }
+function Copy-VerifiedReplacement([string]$Source,[string]$Destination,[string]$ExpectedHash,[bool]$Replace) {
+    Assert-NoLinks $Source; Assert-NoLinks $Destination
+    $existed=Test-Path -LiteralPath $Destination -PathType Leaf
+    if ((Test-Path -LiteralPath $Destination) -and -not $existed) { throw "Destination is not a file: $Destination" }
+    if ($existed -and -not $Replace) { throw "Restore collision: $Destination" }
+    $oldHash=if ($existed) { Get-Hash $Destination } else { $null }
+    $temp=Join-Path (Split-Path -Parent $Destination) ('.modmanager-'+[guid]::NewGuid().ToString('N')+'.tmp')
+    Assert-NoLinks $temp
+    try {
+        $out=[IO.File]::Open($temp,[IO.FileMode]::CreateNew,[IO.FileAccess]::Write,[IO.FileShare]::None)
+        try { $inputStream=[IO.File]::OpenRead($Source); try { $inputStream.CopyTo($out); $out.Flush($true) } finally { $inputStream.Dispose() } } finally { $out.Dispose() }
+        if ((Get-Hash $temp) -ne $ExpectedHash) { throw "Temporary copy hash mismatch: $Destination" }
+        Assert-NoLinks $Destination
+        if ($existed) { if (-not (Test-Path -LiteralPath $Destination -PathType Leaf) -or (Get-Hash $Destination) -ne $oldHash) { throw "Destination changed during copy: $Destination" } }
+        elseif (Test-Path -LiteralPath $Destination) { throw "Destination appeared during copy: $Destination" }
+        [IO.File]::Move($temp,$Destination,$existed)
+        if ((Get-Hash $Destination) -ne $ExpectedHash) { throw "Restored file hash mismatch: $Destination" }
+    } finally { if (Test-Path -LiteralPath $temp -PathType Leaf) { Remove-Item -LiteralPath $temp -Force } }
+}
 function Test-Mutable($File) { return $File.mutable }
 function Get-ManifestIdentity($Manifest) {
     $items=@($Manifest.files | Sort-Object destination | ForEach-Object { [ordered]@{destination=$_.destination;hash=$_.hash;mutable=$_.mutable} })
@@ -291,10 +310,7 @@ function Restore-Managed($Manifest,[string]$SourceRoot,[string]$Target,[string]$
         foreach($file in $files) {
             if ((Test-Path -LiteralPath $file.destination) -and (Get-Hash $file.destination) -eq $file.hash) { continue }
             New-Item -ItemType Directory -Path (Split-Path -Parent $file.destination) -Force | Out-Null
-            $mode=if ($Replace) { [IO.FileMode]::Create } else { [IO.FileMode]::CreateNew }
-            $out=[IO.File]::Open($file.destination,$mode,[IO.FileAccess]::Write,[IO.FileShare]::None)
-            try { $inputStream=[IO.File]::OpenRead($file.source); try { $inputStream.CopyTo($out); $out.Flush($true) } finally { $inputStream.Dispose() } } finally { $out.Dispose() }
-            if ((Get-Hash $file.destination) -ne $file.hash) { throw "Restored file hash mismatch: $($file.destination)" }
+            Copy-VerifiedReplacement $file.source $file.destination $file.hash ([bool]$Replace)
         }
         "Restored $($files.Count) data files."
     } -Target $Target

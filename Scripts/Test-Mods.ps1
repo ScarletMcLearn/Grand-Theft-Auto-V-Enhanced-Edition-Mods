@@ -52,6 +52,14 @@ Check 'restore preserves current data' {
     $found=@(Get-ChildItem -LiteralPath (Join-Path $state 'Backups') -Directory | Where-Object { $p=Join-Path $_.FullName 'RampageFiles\Settings.json'; (Test-Path -LiteralPath $p) -and (Get-Content -LiteralPath $p) -eq 'newer settings' })
     if (!$found.Count) { throw 'current settings were not backed up' }
 }
+Check 'verified temporary copy protects existing file' {
+    Import-Module (Join-Path $PSScriptRoot 'ModManager.psm1') -Force -DisableNameChecking
+    $destination=Join-Path $fixture 'copy-test.txt'; Set-Content -LiteralPath $destination -Value 'original'
+    $sourceFile=Join-Path $source 'loader.txt'
+    Expect 'Temporary copy hash mismatch' { & (Get-Module ModManager) { param($s,$d) Copy-VerifiedReplacement $s $d ('0'*64) $true } $sourceFile $destination }
+    if ((Get-Content -LiteralPath $destination) -ne 'original') { throw 'existing destination was modified' }
+    if (@(Get-ChildItem -LiteralPath $fixture -Filter '.modmanager-*.tmp' -File -Force).Count) { throw 'temporary file remains after handled failure' }
+}
 Check 'switch Vanilla' { if ((& $cli -Action Enable -Profile Vanilla -FixtureRoot $fixture) -ne 'disabled') { throw 'disable failed' }; if (Test-Path -LiteralPath (Join-Path $game 'loader.txt')) { throw 'managed file remains' } }
 Check 'repeat disable' { if ((& $cli -Action Disable -FixtureRoot $fixture) -ne 'disabled') { throw 'repeat disable failed' } }
 Check 'restore configurations' { & $cli -Action Enable -FixtureRoot $fixture | Out-Null; if ((Get-Content -LiteralPath (Join-Path $game 'RampageFiles\Settings.json')) -ne 'custom settings' -or (Get-Content -LiteralPath (Join-Path $game 'RampageFiles\Favourite Vehicles\VehicleData.json')) -ne 'custom favorites') { throw 'configuration lost' } }

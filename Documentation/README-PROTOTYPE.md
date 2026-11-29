@@ -1,9 +1,3 @@
-# Isolated simulation prototype — not ready for deployment
+# Historical prototype notes
 
-The real game is blocked. This prototype operates only on harmless placeholder files in `Simulation`; it never deploys the staged components. Do not use it as a production mod manager. It does not inspect or modify the actual game. Runtime compatibility and link behavior remain unverified.
-
-Run `pwsh -NoProfile -File "G:\Games\GTA V Enhanced Mods\Scripts\Manage-Mods.ps1" -Action Status` for the block status. `-Action Verify` checks staged files against their local SHA256.json manifests; those manifests do not establish authenticity. Run `-Action Test` to execute a fresh, isolated simulation under `Test Runs`. Add `-Simulation` only for the original simulation. `-WhatIf` previews supported mutations. The backup/restore implementation currently covers simulated settings only, not game saves. Restoring while disabled targets external saved configuration and refuses overwrite.
-
-Known gaps: no real deployment implementation or production profile, no original-game backup, no persistent transaction journal or crash recovery, no full unexpected-file scan, no authenticated component manifest, no Windows link compatibility test, and no comprehensive automated rollback test. Existing security issues include an unsigned RUNE64.dll with a third-party detection report and invalid signatures on version.dll and socialclub.dll. Do not launch or modify the game until independently resolved. Rampage 1.4E targets 1.0.1013.17; 1.0.1013.20 compatibility remains untested. No BattlEye setting was changed.
-
-`ModManager.psm1` and `Manifests\Components.json` are work in progress: the command-line manager does not use them, and the module does not implement removal, recovery, or backup. Do not use the module for actual deployment. `Profiles` files describe intended selections only and do not implement switching.
+The former standalone simulation prototype has been replaced by the integrated shared engine. See the repository README for current isolated-only commands, deployment restrictions and unresolved recovery limitations. Earlier simulation data and backups remain preserved and are not migrated automatically.
