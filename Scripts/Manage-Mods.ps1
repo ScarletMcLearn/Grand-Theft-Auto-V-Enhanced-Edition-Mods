@@ -45,10 +45,12 @@ function Get-GamePreflight([string]$game='G:\Games\Grand Theft Auto V Enhanced')
     foreach($file in $manifest.files) { $p=Resolve-ManagedPath $game $file.destination; if (Test-Path -LiteralPath $p) { $conflicts.Add($p) } }
     $rampage=Join-Path $game 'RampageFiles'
     if (Test-Path -LiteralPath $rampage) { $conflicts.Add($rampage) }
+    $candidates=@(Get-ChildItem -LiteralPath $game -File -Force | Where-Object { $_.Name -match '(?i)\.asi$|^scripthook|^(dsound|version|dinput8|xinput1_4)\.dll$' } | Select-Object -ExpandProperty Name)
     $running=@(Get-Process -ErrorAction Stop | Where-Object { $_.ProcessName -match '(?i)^(GTA5|PlayGTAV|Rockstar|SocialClub)' } | Select-Object -ExpandProperty ProcessName)
     "Game version: $version; executable signature: $signature; version match: $($version -eq '1.0.1013.20')."
     "Destination conflicts: $($conflicts.Count)."
     foreach($p in $conflicts) { "Conflict: $p" }
+    "Existing proxy/loader/plugin candidates: $(if($candidates.Count){$candidates -join ', '}else{'none detected'}) (identity not established)."
     "Game/launcher process snapshot: $(if($running.Count){$running -join ', '}else{'none detected'})."
     'Deployment authorization: BLOCKED. Rampage runtime compatibility: UNVERIFIED.'
     if ($version -ne '1.0.1013.20' -or $signature -ne 'Valid' -or $conflicts.Count) { throw 'Game preflight found a version, signature or destination conflict.' }
