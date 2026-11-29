@@ -46,7 +46,10 @@ function Test-CompleteBackup([string]$Snapshot,$Manifest,[string]$Target) {
         $file=Resolve-ManagedPath $Snapshot $item.path
         if (-not (Test-Path -LiteralPath $file -PathType Leaf) -or (Get-Hash $file) -ne $item.hash) { throw "Corrupted backup: $file" }
     }
-    foreach($f in $Manifest.files) { if (-not $seen.Contains([string]$f.destination)) { throw "Incomplete backup manifest: $Snapshot" } }
+    foreach($f in $Manifest.files) {
+        if (-not $seen.Contains([string]$f.destination)) { throw "Incomplete backup manifest: $Snapshot" }
+        if (-not (Test-Mutable $f) -and (Get-Hash (Resolve-ManagedPath $Snapshot $f.destination)) -ne $f.hash) { throw "Immutable backup differs from component manifest: $($f.destination)" }
+    }
     foreach($file in Get-ChildItem -LiteralPath $Snapshot -Recurse -File -Force) {
         Assert-NoLinks $file.FullName
         $relative=[IO.Path]::GetRelativePath($Snapshot,$file.FullName)
