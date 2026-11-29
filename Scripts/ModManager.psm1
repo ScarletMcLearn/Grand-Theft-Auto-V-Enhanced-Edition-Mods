@@ -1,0 +1,125 @@
+Set-StrictMode -Version Latest
+$ErrorActionPreference = 'Stop'
+$script:FixtureRoot = Join-Path (Split-Path -Parent $PSScriptRoot) 'Engine Tests'
+
+function Assert-FixturePath([string]$Path) {
+    $base = [IO.Path]::GetFullPath($script:FixtureRoot).TrimEnd('\') + '\'
+    $full = [IO.Path]::GetFullPath($Path)
+    if (-not $full.StartsWith($base,[StringComparison]::OrdinalIgnoreCase)) { throw "Security gate: only isolated Engine Tests paths are allowed: $full" }
+    Assert-NoLinks $full
+}
+
+function Assert-NoLinks([string]$Path) {
+    $p = [IO.Path]::GetFullPath($Path)
+    while ($p) {
+        $i = Get-Item -LiteralPath $p -Force -ErrorAction SilentlyContinue
+        if ($i -and ($i.Attributes -band [IO.FileAttributes]::ReparsePoint)) { throw "Reparse point refused: $p" }
+        $parent = Split-Path -Parent $p
+        if (!$parent -or $parent -eq $p) { break }; $p = $parent
+    }
+}
+function Resolve-ManagedPath([string]$Root,[string]$Relative) {
+    if ([string]::IsNullOrWhiteSpace($Relative) -or [IO.Path]::IsPathRooted($Relative) -or $Relative -match '(^|[\\/])\.\.([\\/]|$)|:') { throw "Unsafe relative path: $Relative" }
+    $base = [IO.Path]::GetFullPath($Root).TrimEnd('\') + '\'
+    $p = [IO.Path]::GetFullPath((Join-Path $Root $Relative))
+    if (!$p.StartsWith($base,[StringComparison]::OrdinalIgnoreCase)) { throw "Path escapes root: $Relative" }
+    Assert-NoLinks $p
+    return $p
+}
+function Get-Hash([string]$Path) { (Get-FileHash -LiteralPath $Path -Algorithm SHA256).Hash }
+function Convert-InventoryProfile($Inventory,$Profile) {
+    if ($Inventory.schema -ne 1 -or $Profile.schema -ne 1 -or !$Profile.name -or $null -eq $Profile.components) { throw 'Invalid inventory or profile schema.' }
+    $selected = @($Profile.components)
+    $allNames = [Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
+    foreach ($component in $Inventory.components) { if (!$allNames.Add([string]$component.name)) { throw 'Duplicate component name.' } }
+    $chosen = [Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
+    foreach ($name in $selected) { if (!$chosen.Add([string]$name)) { throw 'Duplicate profile component.' }; if (!$allNames.Contains([string]$name)) { throw "Unknown component: $name" } }
+    $files = foreach ($component in $Inventory.components) {
+        if (!$chosen.Contains([string]$component.name)) { continue }
+        foreach ($dependency in $component.dependencies) { if (!$chosen.Contains([string]$dependency)) { throw "Missing dependency: $dependency" } }
+        foreach ($f in $component.files) { [pscustomobject]@{source=$f.source;destination=$f.destination;hash=$f.sha256;mutable=$f.mutable} }
+    }
+    return [pscustomobject]@{schema=1;name=$Profile.name;files=@($files)}
+}
+function Test-ComponentManifest($Manifest,[string]$SourceRoot) {
+    Assert-FixturePath $SourceRoot
+    if ($Manifest.schema -ne 1 -or $null -eq $Manifest.files -or !$Manifest.name) { throw 'Invalid manifest schema.' }
+    $sources = [Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
+    $destinations = [Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
+    foreach ($f in $Manifest.files) {
+        if (!$f.source -or !$f.destination -or $f.hash -notmatch '^[a-fA-F0-9]{64}$' -or $f.mutable -isnot [bool]) { throw 'Invalid manifest file entry.' }
+        if (!$sources.Add([string]$f.source) -or !$destinations.Add([string]$f.destination)) { throw 'Duplicate manifest entry.' }
+        $p = Resolve-ManagedPath $SourceRoot $f.source
+        if (!(Test-Path -LiteralPath $p -PathType Leaf)) { throw "Missing component file: $p" }
+        if ((Get-Hash $p) -ne $f.hash) { throw "Component hash mismatch: $p" }
+    }
+    return $true
+}
+function Invoke-WithLock([string]$StateRoot,[scriptblock]$Operation,[string]$Target) {
+    Assert-FixturePath $StateRoot
+    if (-not $Target) { $Target=$StateRoot }; Assert-FixturePath $Target
+    $canonical=[IO.Path]::GetFullPath($Target).TrimEnd('\').ToUpperInvariant()
+    $hasher=[Security.Cryptography.SHA256]::Create()
+    try { $key=[Convert]::ToHexString($hasher.ComputeHash([Text.Encoding]::UTF8.GetBytes($canonical))) } finally { $hasher.Dispose() }
+    $lockDir=Join-Path $script:FixtureRoot '.locks'; Assert-NoLinks $lockDir
+    New-Item -ItemType Directory -Path $lockDir -Force | Out-Null
+    $lockPath = Join-Path $lockDir ($key+'.lock'); Assert-NoLinks $lockPath
+    try { $lock = [IO.File]::Open($lockPath,[IO.FileMode]::OpenOrCreate,[IO.FileAccess]::ReadWrite,[IO.FileShare]::None) } catch { throw 'Another operation holds the management lock.' }
+    try { & $Operation } finally { $lock.Dispose() }
+}
+function Get-State([string]$StateRoot) {
+    $path=Join-Path $StateRoot 'deployment.json'; Assert-NoLinks $path
+    if (Test-Path -LiteralPath $path) { return Get-Content -LiteralPath $path -Raw | ConvertFrom-Json }
+    return $null
+}
+function Test-Deployment($Manifest,[string]$Target,[string]$StateRoot) {
+    Assert-FixturePath $Target; Assert-FixturePath $StateRoot
+    $state=Get-State $StateRoot
+    if (!$state) { foreach($f in $Manifest.files) { $p=Resolve-ManagedPath $Target $f.destination; if (Test-Path -LiteralPath $p) { throw "Disabled state has leftover or conflicting file: $p" } }; return 'disabled' }
+    if (@($state.files).Count -ne @($Manifest.files).Count) { throw 'Deployment ledger incomplete.' }
+    foreach ($f in $Manifest.files) {
+        $matches=@($state.files | Where-Object { $_.destination -eq $f.destination })
+        if ($matches.Count -ne 1) { throw 'Deployment ledger incomplete or duplicate.' }
+        $p=Resolve-ManagedPath $Target $f.destination
+        if (!(Test-Path -LiteralPath $p -PathType Leaf)) { throw "Managed file missing: $p" }
+        if (!$f.mutable -and ((Get-Hash $p) -ne $f.hash -or $matches[0].hash -ne $f.hash)) { throw "Managed file changed or ledger tampered: $p" }
+    }
+    return 'enabled'
+}
+function Install-Managed($Manifest,[string]$SourceRoot,[string]$Target,[string]$StateRoot,[switch]$WhatIf) {
+    Assert-FixturePath $SourceRoot; Assert-FixturePath $Target; Assert-FixturePath $StateRoot
+    $paths=@($SourceRoot,$Target,$StateRoot) | ForEach-Object { [IO.Path]::GetFullPath($_).TrimEnd('\') }
+    for($i=0;$i -lt $paths.Count;$i++){for($j=$i+1;$j -lt $paths.Count;$j++){if($paths[$i] -eq $paths[$j] -or $paths[$i].StartsWith($paths[$j]+'\',[StringComparison]::OrdinalIgnoreCase) -or $paths[$j].StartsWith($paths[$i]+'\',[StringComparison]::OrdinalIgnoreCase)){throw 'Source, target, and state paths must not overlap.'}}}
+    Assert-NoLinks $SourceRoot; Assert-NoLinks $Target; Assert-NoLinks $StateRoot
+    $null=Test-ComponentManifest $Manifest $SourceRoot
+    if (Test-Path -LiteralPath (Join-Path $StateRoot 'journal.json')) { throw 'Interrupted transaction requires manual recovery.' }
+    if (Get-State $StateRoot) { return Test-Deployment $Manifest $Target $StateRoot }
+    foreach ($f in $Manifest.files) { $dst=Resolve-ManagedPath $Target $f.destination; if (Test-Path -LiteralPath $dst) { throw "Destination collision: $dst" } }
+    if ($WhatIf) { return 'Would install managed files.' }
+    Invoke-WithLock $StateRoot {
+        if (Test-Path -LiteralPath (Join-Path $StateRoot 'journal.json')) { throw 'Interrupted transaction requires manual recovery.' }
+        $null=Test-ComponentManifest $Manifest $SourceRoot
+        if (Get-State $StateRoot) { throw 'Deployment changed during preparation.' }
+        foreach ($f in $Manifest.files) { if (Test-Path -LiteralPath (Resolve-ManagedPath $Target $f.destination)) { throw 'Destination collision during preparation.' } }
+        $journal=Join-Path $StateRoot 'journal.json'
+        @{operation='install';files=@($Manifest.files | ForEach-Object { @{destination=$_.destination;hash=$_.hash} })} | ConvertTo-Json -Depth 8 | Set-Content -LiteralPath $journal -Encoding UTF8
+        $created=[Collections.Generic.List[string]]::new()
+        try {
+            foreach ($f in $Manifest.files) {
+                $src=Resolve-ManagedPath $SourceRoot $f.source; $dst=Resolve-ManagedPath $Target $f.destination
+                New-Item -ItemType Directory -Path (Split-Path -Parent $dst) -Force | Out-Null
+                $out = [IO.File]::Open($dst,[IO.FileMode]::CreateNew,[IO.FileAccess]::Write,[IO.FileShare]::None)
+                $created.Add($dst)
+                try { $inputStream = [IO.File]::OpenRead($src); try { $inputStream.CopyTo($out); $out.Flush($true) } finally { $inputStream.Dispose() } } finally { $out.Dispose() }
+                if ((Get-Hash $dst) -ne $f.hash) { throw "Copy verification failed: $dst" }
+            }
+            @{schema=1;files=@($Manifest.files | ForEach-Object { @{destination=$_.destination;hash=$_.hash} })} | ConvertTo-Json -Depth 8 | Set-Content -LiteralPath (Join-Path $StateRoot 'deployment.json') -Encoding UTF8
+            Remove-Item -LiteralPath $journal
+        } catch {
+            foreach ($p in $created) { if (Test-Path -LiteralPath $p) { Remove-Item -LiteralPath $p -Force } }
+            throw
+        }
+        'enabled'
+    } -Target $Target
+}
+Export-ModuleMember -Function Assert-NoLinks,Resolve-ManagedPath,Convert-InventoryProfile,Test-ComponentManifest,Test-Deployment,Install-Managed,Invoke-WithLock
