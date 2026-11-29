@@ -30,19 +30,43 @@ function Verify-Staged {
     }
     'Local hashes establish consistency, not authenticity.'
 }
+function Get-GamePreflight([string]$game='G:\Games\Grand Theft Auto V Enhanced') {
+    $exe=Join-Path $game 'GTA5_Enhanced.exe'; Assert-NoLinks $exe
+    if (-not (Test-Path -LiteralPath $exe -PathType Leaf)) { throw "Game executable missing: $exe" }
+    $item=Get-Item -LiteralPath $exe
+    $version=$item.VersionInfo.FileVersion
+    $signature=(Get-AuthenticodeSignature -LiteralPath $exe).Status
+    $inventoryPath=Join-Path $root 'Manifests\Components.json'; Assert-NoLinks $inventoryPath
+    $profilePath=Join-Path $root 'Profiles\Rampage.json'; Assert-NoLinks $profilePath
+    $inventory=Get-Content -LiteralPath $inventoryPath -Raw | ConvertFrom-Json
+    $profile=Get-Content -LiteralPath $profilePath -Raw | ConvertFrom-Json
+    $manifest=Convert-InventoryProfile $inventory $profile
+    $conflicts=[Collections.Generic.List[string]]::new()
+    foreach($file in $manifest.files) { $p=Resolve-ManagedPath $game $file.destination; if (Test-Path -LiteralPath $p) { $conflicts.Add($p) } }
+    $rampage=Join-Path $game 'RampageFiles'
+    if (Test-Path -LiteralPath $rampage) { $conflicts.Add($rampage) }
+    $running=@(Get-Process -ErrorAction Stop | Where-Object { $_.ProcessName -match '(?i)^(GTA5|PlayGTAV|Rockstar|SocialClub)' } | Select-Object -ExpandProperty ProcessName)
+    "Game version: $version; executable signature: $signature; version match: $($version -eq '1.0.1013.20')."
+    "Destination conflicts: $($conflicts.Count)."
+    foreach($p in $conflicts) { "Conflict: $p" }
+    "Game/launcher process snapshot: $(if($running.Count){$running -join ', '}else{'none detected'})."
+    'Deployment authorization: BLOCKED. Rampage runtime compatibility: UNVERIFIED.'
+    if ($version -ne '1.0.1013.20' -or $signature -ne 'Valid' -or $conflicts.Count) { throw 'Game preflight found a version, signature or destination conflict.' }
+}
 if ($Action -eq 'Help') { 'Actions: Status Verify Install Enable Disable Backup Restore BackupGameSaves Recover Uninstall Test Help. Use -FixtureRoot only for isolated test data. Real-game deployment is blocked; real save location is unverified.'; return }
-if ($Action -eq 'Test') { if ($PSCmdlet.ShouldProcess('isolated fixtures','Run shared-engine, integrated, launcher, interruption and synchronization tests')) { & (Join-Path $PSScriptRoot 'Test-SharedEngine.ps1'); & (Join-Path $PSScriptRoot 'Test-Mods.ps1'); & (Join-Path $PSScriptRoot 'Test-Launchers.ps1'); & (Join-Path $PSScriptRoot 'Test-Interruption.ps1'); & (Join-Path $PSScriptRoot 'Test-Sync.ps1') }; return }
+if ($Action -eq 'Test') { if ($PSCmdlet.ShouldProcess('isolated fixtures','Run shared-engine, integrated, launcher, interruption, synchronization and preflight tests')) { & (Join-Path $PSScriptRoot 'Test-SharedEngine.ps1'); & (Join-Path $PSScriptRoot 'Test-Mods.ps1'); & (Join-Path $PSScriptRoot 'Test-Launchers.ps1'); & (Join-Path $PSScriptRoot 'Test-Interruption.ps1'); & (Join-Path $PSScriptRoot 'Test-Sync.ps1'); & (Join-Path $PSScriptRoot 'Test-Preflight.ps1') }; return }
 if (!$FixtureRoot) {
     if ($Action -eq 'Status') {
         "Selected profile: $Profile"; 'Active profile: not established for actual game; deployment is BLOCKED.'
         $index=Join-Path $root 'Manifests\Components.json'; Assert-NoLinks $index
         if (Test-Path -LiteralPath $index -PathType Leaf) { $inventory=Get-Content -LiteralPath $index -Raw | ConvertFrom-Json; foreach($c in $inventory.components) { "Component: $($c.name) $($c.version)" } }
         try { Verify-Staged } catch { throw "Staged component integrity: FAILED or unavailable: $($_.Exception.Message)" }
+        Get-GamePreflight
         "Backup directory present: $(Test-Path -LiteralPath (Join-Path $root 'Backups') -PathType Container) (contents not validated)."
         'Actual transaction status: not established; legacy simulation and backups preserved.'
         'Runtime compatibility: UNVERIFIED. Disabled managed mods do not establish a clean game.'; return
     }
-    if ($Action -eq 'Verify') { Verify-Staged; 'Actual deployment: BLOCKED. Runtime compatibility: UNVERIFIED.'; return }
+    if ($Action -eq 'Verify') { Verify-Staged; Get-GamePreflight; return }
     if ($Action -eq 'BackupGameSaves') { throw 'BLOCKED: GTA V Enhanced save location has not been verified on this machine.' }
     throw 'BLOCKED: actual game deployment and execution are prohibited pending security review.'
 }

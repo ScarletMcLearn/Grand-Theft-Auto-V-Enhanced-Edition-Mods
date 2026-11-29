@@ -6,7 +6,7 @@ $source=Join-Path $fixture 'Source directory'
 $sourceRepo=if(Test-Path -LiteralPath (Join-Path $root 'Enable Mods.cmd')){$root}else{Join-Path (Split-Path -Parent $root) 'Grand-Theft-Auto-V-Enhanced-Edition-Mods'}
 $sync=Join-Path $PSScriptRoot 'Sync-Operational.ps1'
 New-Item -ItemType Directory -Path $fixture | Out-Null
-$approved=@('Scripts\Manage-Mods.ps1','Scripts\ModManager.psm1','Scripts\Create-Inventory.ps1','Scripts\Stage-Mod-Archives.ps1','Scripts\Test-SharedEngine.ps1','Scripts\Test-Mods.ps1','Scripts\Test-Launchers.ps1','Scripts\Test-Interruption.ps1','Scripts\Test-Interruption-Worker.ps1','Scripts\Sync-Operational.ps1','Scripts\Test-Sync.ps1','Manifests\Components.json','Profiles\Vanilla.json','Profiles\Rampage.json','Documentation\README-PROTOTYPE.md','README.md')
+$approved=@('Scripts\Manage-Mods.ps1','Scripts\ModManager.psm1','Scripts\Create-Inventory.ps1','Scripts\Stage-Mod-Archives.ps1','Scripts\Test-SharedEngine.ps1','Scripts\Test-Mods.ps1','Scripts\Test-Launchers.ps1','Scripts\Test-Interruption.ps1','Scripts\Test-Interruption-Worker.ps1','Scripts\Sync-Operational.ps1','Scripts\Test-Sync.ps1','Scripts\Test-Preflight.ps1','Manifests\Components.json','Profiles\Vanilla.json','Profiles\Rampage.json','Documentation\README-PROTOTYPE.md','README.md')
 foreach($name in @('Mod Status','Enable Mods','Disable Mods','Verify Mods','Backup Mods','Restore Mods','Backup Game Saves','Recover Mods','Uninstall Mods','Run Tests')) { $approved+=($name+'.cmd') }
 foreach($rel in $approved) { $to=Join-Path $source $rel; New-Item -ItemType Directory -Path (Split-Path -Parent $to) -Force | Out-Null; Copy-Item -LiteralPath (Join-Path $sourceRepo $rel) -Destination $to }
 $count=0
