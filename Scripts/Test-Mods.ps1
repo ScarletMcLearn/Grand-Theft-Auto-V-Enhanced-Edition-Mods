@@ -25,6 +25,8 @@ $passed=0
 function Check([string]$label,[scriptblock]$test) { try { & $test; $script:passed++; "PASS $label" } catch { "FAIL $label : $_"; throw } }
 function Expect([string]$text,[scriptblock]$test) { try { & $test | Out-Null } catch { if ($_.Exception.Message -like "*$text*") { return }; throw }; throw "Expected error: $text" }
 Check 'security gate' { Expect 'BLOCKED' { & $cli -Action Enable } }
+Check 'real save location unavailable' { Expect 'save location has not been verified' { & $cli -Action BackupGameSaves } }
+Check 'fixture saves backed up read-only' { $save=Join-Path $fixture 'Save Fixtures'; New-Item -ItemType Directory -Path $save | Out-Null; Set-Content -LiteralPath (Join-Path $save 'SGTA50000') -Value 'fixture save'; Set-Content -LiteralPath (Join-Path $save 'private.txt') -Value 'not a save'; $hash=(Get-FileHash -LiteralPath (Join-Path $save 'SGTA50000')).Hash; $dest=& $cli -Action BackupGameSaves -FixtureRoot $fixture; if ((Get-FileHash -LiteralPath (Join-Path $dest 'SGTA50000')).Hash -ne $hash -or (Get-FileHash -LiteralPath (Join-Path $save 'SGTA50000')).Hash -ne $hash -or (Test-Path -LiteralPath (Join-Path $dest 'private.txt'))) { throw 'save backup mismatch or unexpected file' } }
 Check 'clean verify' { if ((& $cli -Action Verify -FixtureRoot $fixture) -notmatch 'disabled') { throw 'expected disabled' } }
 Check 'dry run enable' { & $cli -Action Enable -FixtureRoot $fixture -WhatIf; if (Test-Path -LiteralPath (Join-Path $game 'loader.txt')) { throw 'dry run wrote file' } }
 Check 'enable' { if ((& $cli -Action Enable -FixtureRoot $fixture) -ne 'enabled') { throw 'enable failed' } }
@@ -34,6 +36,19 @@ Check 'dry run Vanilla' { & $cli -Action Enable -Profile Vanilla -FixtureRoot $f
 Check 'legacy ledger refused and preserved' { $p=Join-Path $state 'deployment.json'; $original=Get-Content -LiteralPath $p -Raw; $old=$original | ConvertFrom-Json; $old.schema=1; $old | ConvertTo-Json -Depth 8 | Set-Content -LiteralPath $p; try { Expect 'ledger incomplete or invalid' { & $cli -Action Status -FixtureRoot $fixture }; if (!(Test-Path -LiteralPath $p)) { throw 'legacy ledger removed' } } finally { Set-Content -LiteralPath $p -Value $original } }
 Set-Content -LiteralPath (Join-Path $game 'RampageFiles\Settings.json') -Value 'custom settings'
 Set-Content -LiteralPath (Join-Path $game 'RampageFiles\Favourite Vehicles\VehicleData.json') -Value 'custom favorites'
+Check 'backup dry run' { & $cli -Action Backup -FixtureRoot $fixture -WhatIf; if (Test-Path -LiteralPath (Join-Path $state 'Backups')) { throw 'dry run created backup' } }
+Check 'standalone backups' { $one=& $cli -Action Backup -FixtureRoot $fixture; $two=& $cli -Action Backup -FixtureRoot $fixture; if ($one -eq $two -or !(Test-Path -LiteralPath (Join-Path $one 'backup-complete.json')) -or !(Test-Path -LiteralPath (Join-Path $two 'backup-complete.json'))) { throw 'backup missing or overwritten' } }
+Check 'restore preserves current data' {
+    $snapshot=(Get-ChildItem -LiteralPath (Join-Path $state 'Backups') -Directory | Sort-Object Name | Select-Object -First 1).FullName
+    $settings=Join-Path $game 'RampageFiles\Settings.json'; Set-Content -LiteralPath $settings -Value 'newer settings'
+    Expect 'Restore collision' { & $cli -Action Restore -FixtureRoot $fixture -BackupPath $snapshot }
+    & $cli -Action Restore -FixtureRoot $fixture -BackupPath $snapshot -Replace -WhatIf
+    if ((Get-Content -LiteralPath $settings) -ne 'newer settings') { throw 'dry run changed data' }
+    & $cli -Action Restore -FixtureRoot $fixture -BackupPath $snapshot -Replace | Out-Null
+    if ((Get-Content -LiteralPath $settings) -ne 'custom settings') { throw 'restore failed' }
+    $found=@(Get-ChildItem -LiteralPath (Join-Path $state 'Backups') -Directory | Where-Object { $p=Join-Path $_.FullName 'RampageFiles\Settings.json'; (Test-Path -LiteralPath $p) -and (Get-Content -LiteralPath $p) -eq 'newer settings' })
+    if (!$found.Count) { throw 'current settings were not backed up' }
+}
 Check 'switch Vanilla' { if ((& $cli -Action Enable -Profile Vanilla -FixtureRoot $fixture) -ne 'disabled') { throw 'disable failed' }; if (Test-Path -LiteralPath (Join-Path $game 'loader.txt')) { throw 'managed file remains' } }
 Check 'repeat disable' { if ((& $cli -Action Disable -FixtureRoot $fixture) -ne 'disabled') { throw 'repeat disable failed' } }
 Check 'restore configurations' { & $cli -Action Enable -FixtureRoot $fixture | Out-Null; if ((Get-Content -LiteralPath (Join-Path $game 'RampageFiles\Settings.json')) -ne 'custom settings' -or (Get-Content -LiteralPath (Join-Path $game 'RampageFiles\Favourite Vehicles\VehicleData.json')) -ne 'custom favorites') { throw 'configuration lost' } }
@@ -50,7 +65,8 @@ Check 'recover committed transaction' {
     if (Test-Path -LiteralPath (Join-Path $state 'journal.json')) { throw 'journal remains' }
 }
 Check 'recovery no transaction' { if ((& $cli -Action Recover -FixtureRoot $fixture) -ne 'no transaction') { throw 'wrong recovery status' } }
-Check 'uninstall preserves unrelated' { & $cli -Action Uninstall -FixtureRoot $fixture | Out-Null; if ((Get-Content -LiteralPath (Join-Path $game 'unrelated.txt')) -ne 'keep') { throw 'unrelated changed' } }
+Check 'uninstall preserves unrelated' { & $cli -Action Uninstall -FixtureRoot $fixture | Out-Null; foreach($c in $components) { foreach($f in $c.files) { if (Test-Path -LiteralPath (Join-Path $game $f.destination)) { throw "managed file remains: $($f.destination)" } } }; if ((Get-Content -LiteralPath (Join-Path $game 'unrelated.txt')) -ne 'keep') { throw 'unrelated changed' }; if (@(Get-ChildItem -LiteralPath (Join-Path $state 'Backups') -Directory).Count -lt 2) { throw 'backups missing' } }
+Check 'disabled backup refused' { Expect 'Backup requires an enabled' { & $cli -Action Backup -FixtureRoot $fixture } }
 Check 'destination collision' { $p=Join-Path $game 'loader.txt'; Set-Content -LiteralPath $p -Value 'unmanaged'; try { Expect 'Destination collision' { & $cli -Action Enable -FixtureRoot $fixture } } finally { Remove-Item -LiteralPath $p } }
 Check 'invalid hash' { $p=Join-Path $source 'loader.txt'; Add-Content -LiteralPath $p -Value 'tamper'; Expect 'hash mismatch' { & $cli -Action Enable -FixtureRoot $fixture } }
 Check 'invalid profile parameter' { Expect 'ValidateSet' { & $cli -Action Enable -Profile 'unknown' -FixtureRoot $fixture } }

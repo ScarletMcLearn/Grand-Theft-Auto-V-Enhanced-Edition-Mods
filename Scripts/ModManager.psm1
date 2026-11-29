@@ -203,6 +203,106 @@ function Install-Managed($Manifest,[string]$SourceRoot,[string]$Target,[string]$
         'enabled'
     } -Target $Target
 }
+function New-VerifiedSnapshot($Manifest,[string]$Target,[string]$StateRoot) {
+    $dataDirs=@('RampageFiles\Saved Vehicles','RampageFiles\Saved Outfits','RampageFiles\Saved Loadouts','RampageFiles\Saved Teleports','RampageFiles\Spooner\INI','RampageFiles\Spooner\JSON','RampageFiles\Spooner\XML')
+    $copies=[Collections.Generic.List[object]]::new()
+    foreach ($f in $Manifest.files) {
+        $mutable=Test-Mutable $f
+        if ($mutable -and [IO.Path]::GetExtension($f.destination) -notin @('.json','.xml','.ini','.txt')) { throw "Unsafe mutable file type: $($f.destination)" }
+        $copies.Add([pscustomobject]@{relative=$f.destination;path=(Resolve-ManagedPath $Target $f.destination);mutable=$mutable})
+    }
+    $ledger=Join-Path $StateRoot 'deployment.json'; Assert-NoLinks $ledger
+    if (-not (Test-Path -LiteralPath $ledger -PathType Leaf)) { throw 'Deployment state missing for backup.' }
+    if (@($Manifest.files | Where-Object { $_.destination -ieq '.manager\deployment.json' }).Count) { throw 'Manifest conflicts with backup metadata.' }
+    $copies.Add([pscustomobject]@{relative='.manager\deployment.json';path=$ledger;mutable=$false})
+    foreach ($dir in $dataDirs) {
+        $path=Resolve-ManagedPath $Target $dir
+        if (-not (Test-Path -LiteralPath $path -PathType Container)) { continue }
+        foreach ($file in Get-ChildItem -LiteralPath $path -File -Recurse -Force) {
+            Assert-NoLinks $file.FullName
+            if ($file.Extension -notin @('.json','.xml','.ini','.txt')) { throw "Unsafe generated data file: $($file.FullName)" }
+            $copies.Add([pscustomobject]@{relative=[IO.Path]::GetRelativePath($Target,$file.FullName);path=$file.FullName;mutable=$false})
+        }
+    }
+    $snapshot=Join-Path (Join-Path $StateRoot 'Backups') ((Get-Date -Format 'yyyyMMdd-HHmmss-fff')+'-'+[guid]::NewGuid().ToString('N'))
+    Assert-NoLinks $snapshot
+    foreach ($item in $copies) {
+        $out=Resolve-ManagedPath $snapshot $item.relative
+        New-Item -ItemType Directory -Path (Split-Path -Parent $out) -Force | Out-Null
+        Copy-Item -LiteralPath $item.path -Destination $out
+        if ((Get-Hash $out) -ne (Get-Hash $item.path)) { throw "Preservation failed: $($item.path)" }
+    }
+    $backupFiles=@(foreach($item in $copies) { $out=Resolve-ManagedPath $snapshot $item.relative; [ordered]@{path=$item.relative;hash=(Get-Hash $out)} })
+    foreach($f in $Manifest.files) { if (-not (Test-Mutable $f) -and (Get-Hash (Resolve-ManagedPath $snapshot $f.destination)) -ne $f.hash) { throw "Immutable backup hash mismatch: $($f.destination)" } }
+    $backupRecord=[ordered]@{schema=1;target=[IO.Path]::GetFullPath($Target);manifest=(Get-ManifestIdentity $Manifest);files=$backupFiles}
+    $pending=Join-Path $snapshot 'backup-pending.json'; $complete=Join-Path $snapshot 'backup-complete.json'
+    $backupRecord | ConvertTo-Json -Depth 8 | Set-Content -LiteralPath $pending -Encoding UTF8
+    Move-Item -LiteralPath $pending -Destination $complete
+    if (-not (Test-CompleteBackup $snapshot $Manifest $Target)) { throw 'Backup did not complete.' }
+    return $snapshot
+}
+function Backup-Managed($Manifest,[string]$SourceRoot,[string]$Target,[string]$StateRoot,[switch]$WhatIf) {
+    Assert-FixturePath $SourceRoot; Assert-FixturePath $Target; Assert-FixturePath $StateRoot
+    $paths=@($SourceRoot,$Target,$StateRoot) | ForEach-Object { [IO.Path]::GetFullPath($_).TrimEnd('\') }
+    for($i=0;$i -lt $paths.Count;$i++){for($j=$i+1;$j -lt $paths.Count;$j++){if($paths[$i] -eq $paths[$j] -or $paths[$i].StartsWith($paths[$j]+'\',[StringComparison]::OrdinalIgnoreCase) -or $paths[$j].StartsWith($paths[$i]+'\',[StringComparison]::OrdinalIgnoreCase)){throw 'Source, target, and state paths must not overlap.'}}}
+    $null=Test-ComponentManifest $Manifest $SourceRoot
+    if ((Test-Deployment $Manifest $Target $StateRoot) -ne 'enabled') { throw 'Backup requires an enabled isolated profile.' }
+    if ($WhatIf) { return 'Would back up managed files.' }
+    Invoke-WithLock $StateRoot {
+        $null=Test-ComponentManifest $Manifest $SourceRoot
+        if ((Test-Deployment $Manifest $Target $StateRoot) -ne 'enabled') { throw 'Backup requires an enabled isolated profile.' }
+        New-VerifiedSnapshot $Manifest $Target $StateRoot
+    } -Target $Target
+}
+function Restore-Managed($Manifest,[string]$SourceRoot,[string]$Target,[string]$StateRoot,[string]$BackupPath,[switch]$Replace,[switch]$WhatIf) {
+    Assert-FixturePath $SourceRoot; Assert-FixturePath $Target; Assert-FixturePath $StateRoot
+    $paths=@($SourceRoot,$Target,$StateRoot) | ForEach-Object { [IO.Path]::GetFullPath($_).TrimEnd('\') }
+    for($i=0;$i -lt $paths.Count;$i++){for($j=$i+1;$j -lt $paths.Count;$j++){if($paths[$i] -eq $paths[$j] -or $paths[$i].StartsWith($paths[$j]+'\',[StringComparison]::OrdinalIgnoreCase) -or $paths[$j].StartsWith($paths[$i]+'\',[StringComparison]::OrdinalIgnoreCase)){throw 'Source, target, and state paths must not overlap.'}}}
+    if (-not $BackupPath) { throw 'Select a backup directory.' }
+    $base=[IO.Path]::GetFullPath((Join-Path $StateRoot 'Backups')).TrimEnd('\')+'\'
+    $snapshot=[IO.Path]::GetFullPath($BackupPath)
+    if (-not $snapshot.StartsWith($base,[StringComparison]::OrdinalIgnoreCase) -or (Split-Path -Parent $snapshot).TrimEnd('\') -ne $base.TrimEnd('\')) { throw 'Backup must be an immediate directory inside the fixture backup root.' }
+    Assert-NoLinks $snapshot
+    $null=Test-ComponentManifest $Manifest $SourceRoot
+    if ((Test-Deployment $Manifest $Target $StateRoot) -ne 'enabled') { throw 'Restore requires an enabled isolated profile.' }
+    if (-not (Test-CompleteBackup $snapshot $Manifest $Target)) { throw 'Backup is incomplete.' }
+    $record=Get-Content -LiteralPath (Join-Path $snapshot 'backup-complete.json') -Raw | ConvertFrom-Json
+    $files=@(foreach($entry in $record.files) {
+        $relative=[string]$entry.path
+        $isMutable=@($Manifest.files | Where-Object { $_.destination -eq $relative -and (Test-Mutable $_) }).Count -eq 1
+        $isData=$relative -match '^RampageFiles\\(Saved Vehicles|Saved Outfits|Saved Loadouts|Saved Teleports|Spooner\\(INI|JSON|XML))\\' -and [IO.Path]::GetExtension($relative) -in @('.json','.xml','.ini','.txt')
+        if ($isMutable -or $isData) { $src=Resolve-ManagedPath $snapshot $relative; $dst=Resolve-ManagedPath $Target $relative; if ((Test-Path -LiteralPath $dst) -and (Get-Hash $dst) -ne $entry.hash -and -not $Replace) { throw "Restore collision; replacement requires explicit authorization: $dst" }; [pscustomobject]@{source=$src;destination=$dst;hash=$entry.hash} }
+    })
+    if ($WhatIf) { return "Would restore $($files.Count) data files." }
+    Invoke-WithLock $StateRoot {
+        if ((Test-Deployment $Manifest $Target $StateRoot) -ne 'enabled' -or -not (Test-CompleteBackup $snapshot $Manifest $Target)) { throw 'Restore verification failed.' }
+        foreach($file in $files) { if ((Test-Path -LiteralPath $file.destination) -and (Get-Hash $file.destination) -ne $file.hash -and -not $Replace) { throw "Restore collision; replacement requires explicit authorization: $($file.destination)" } }
+        if ($Replace) { $null=New-VerifiedSnapshot $Manifest $Target $StateRoot }
+        foreach($file in $files) {
+            if ((Test-Path -LiteralPath $file.destination) -and (Get-Hash $file.destination) -eq $file.hash) { continue }
+            New-Item -ItemType Directory -Path (Split-Path -Parent $file.destination) -Force | Out-Null
+            $mode=if ($Replace) { [IO.FileMode]::Create } else { [IO.FileMode]::CreateNew }
+            $out=[IO.File]::Open($file.destination,$mode,[IO.FileAccess]::Write,[IO.FileShare]::None)
+            try { $inputStream=[IO.File]::OpenRead($file.source); try { $inputStream.CopyTo($out); $out.Flush($true) } finally { $inputStream.Dispose() } } finally { $out.Dispose() }
+            if ((Get-Hash $file.destination) -ne $file.hash) { throw "Restored file hash mismatch: $($file.destination)" }
+        }
+        "Restored $($files.Count) data files."
+    } -Target $Target
+}
+function Backup-FixtureSaves([string]$SaveRoot,[string]$StateRoot,[switch]$WhatIf) {
+    Assert-FixturePath $SaveRoot; Assert-FixturePath $StateRoot
+    $save=[IO.Path]::GetFullPath($SaveRoot).TrimEnd('\'); $state=[IO.Path]::GetFullPath($StateRoot).TrimEnd('\')
+    if ($save -eq $state -or $save.StartsWith($state+'\',[StringComparison]::OrdinalIgnoreCase) -or $state.StartsWith($save+'\',[StringComparison]::OrdinalIgnoreCase)) { throw 'Save and state directories must not overlap.' }
+    $files=@(Get-ChildItem -LiteralPath $save -File -Force | Where-Object { $_.Name -match '^SGTA5[0-9]{4}$' })
+    if (-not $files.Count) { throw 'No recognized fixture save files found.' }
+    foreach($f in $files) { Assert-NoLinks $f.FullName }
+    if ($WhatIf) { return "Would back up $($files.Count) fixture saves." }
+    $destination=Join-Path (Join-Path $state 'Save Backups') ((Get-Date -Format 'yyyyMMdd-HHmmss-fff')+'-'+[guid]::NewGuid().ToString('N'))
+    Assert-NoLinks $destination; New-Item -ItemType Directory -Path $destination | Out-Null
+    $records=@(foreach($f in $files) { $hash=Get-Hash $f.FullName; $out=Join-Path $destination $f.Name; Copy-Item -LiteralPath $f.FullName -Destination $out; if ((Get-Hash $out) -ne $hash -or (Get-Hash $f.FullName) -ne $hash) { throw "Save changed during backup: $($f.Name)" }; @{name=$f.Name;sha256=$hash} })
+    @{schema=1;kind='fixture-only';files=$records} | ConvertTo-Json -Depth 6 | Set-Content -LiteralPath (Join-Path $destination 'backup-complete.json') -Encoding utf8
+    return $destination
+}
 function Remove-Managed($Manifest,[string]$SourceRoot,[string]$Target,[string]$StateRoot,[switch]$WhatIf) {
     Assert-FixturePath $SourceRoot; Assert-FixturePath $Target; Assert-FixturePath $StateRoot
     $paths=@($SourceRoot,$Target,$StateRoot) | ForEach-Object { [IO.Path]::GetFullPath($_).TrimEnd('\') }
@@ -217,38 +317,7 @@ function Remove-Managed($Manifest,[string]$SourceRoot,[string]$Target,[string]$S
         $null=Test-ComponentManifest $Manifest $SourceRoot
         if (-not (Get-State $StateRoot)) { return Test-Deployment $Manifest $Target $StateRoot }
         $null=Test-Deployment $Manifest $Target $StateRoot
-        $dataDirs=@('RampageFiles\Saved Vehicles','RampageFiles\Saved Outfits','RampageFiles\Saved Loadouts','RampageFiles\Saved Teleports','RampageFiles\Spooner\INI','RampageFiles\Spooner\JSON','RampageFiles\Spooner\XML')
-        $copies=[Collections.Generic.List[object]]::new()
-        foreach ($f in $Manifest.files) {
-            $mutable=Test-Mutable $f
-            if ($mutable -and [IO.Path]::GetExtension($f.destination) -notin @('.json','.xml','.ini','.txt')) { throw "Unsafe mutable file type: $($f.destination)" }
-            $copies.Add([pscustomobject]@{relative=$f.destination;path=(Resolve-ManagedPath $Target $f.destination);mutable=$mutable})
-        }
-        foreach ($dir in $dataDirs) {
-            $path=Resolve-ManagedPath $Target $dir
-            if (-not (Test-Path -LiteralPath $path -PathType Container)) { continue }
-            foreach ($file in Get-ChildItem -LiteralPath $path -File -Recurse -Force) {
-                Assert-NoLinks $file.FullName
-                if ($file.Extension -notin @('.json','.xml','.ini','.txt')) { throw "Unsafe generated data file: $($file.FullName)" }
-                $rel=[IO.Path]::GetRelativePath($Target,$file.FullName)
-                $copies.Add([pscustomobject]@{relative=$rel;path=$file.FullName;mutable=$false})
-            }
-        }
-        $snapshot=Join-Path (Join-Path $StateRoot 'Backups') ((Get-Date -Format 'yyyyMMdd-HHmmss-fff')+'-'+[guid]::NewGuid().ToString('N'))
-        Assert-NoLinks $snapshot
-        foreach ($item in $copies) {
-            $out=Resolve-ManagedPath $snapshot $item.relative
-            New-Item -ItemType Directory -Path (Split-Path -Parent $out) -Force | Out-Null
-            Copy-Item -LiteralPath $item.path -Destination $out
-            if ((Get-Hash $out) -ne (Get-Hash $item.path)) { throw "Preservation failed: $($item.path)" }
-        }
-        $backupFiles=@(foreach($item in $copies) { $out=Resolve-ManagedPath $snapshot $item.relative; [ordered]@{path=$item.relative;hash=(Get-Hash $out)} })
-        foreach($f in $Manifest.files) { if (-not (Test-Mutable $f) -and (Get-Hash (Resolve-ManagedPath $snapshot $f.destination)) -ne $f.hash) { throw "Immutable backup hash mismatch: $($f.destination)" } }
-        $backupRecord=[ordered]@{schema=1;target=[IO.Path]::GetFullPath($Target);manifest=(Get-ManifestIdentity $Manifest);files=$backupFiles}
-        $pending=Join-Path $snapshot 'backup-pending.json'; $complete=Join-Path $snapshot 'backup-complete.json'
-        $backupRecord | ConvertTo-Json -Depth 8 | Set-Content -LiteralPath $pending -Encoding UTF8
-        Move-Item -LiteralPath $pending -Destination $complete
-        if (-not (Test-CompleteBackup $snapshot $Manifest $Target)) { throw 'Backup did not complete.' }
+        $snapshot=New-VerifiedSnapshot $Manifest $Target $StateRoot
         $journal=Join-Path $StateRoot 'journal.json'
         $record=@{schema=1;id=[guid]::NewGuid().ToString('N');operation='remove';target=[IO.Path]::GetFullPath($Target);manifest=(Get-ManifestIdentity $Manifest);backup=(Split-Path -Leaf $snapshot);files=@($Manifest.files | ForEach-Object { @{destination=$_.destination;hash=(Get-Hash (Resolve-ManagedPath $snapshot $_.destination))} })}
         Write-NewJournal $StateRoot $record
@@ -344,4 +413,4 @@ function Recover-Managed($Manifest,[string]$SourceRoot,[string]$Target,[string]$
         return 'recovered'
     } -Target $Target
 }
-Export-ModuleMember -Function Assert-NoLinks,Resolve-ManagedPath,Convert-InventoryProfile,Test-ComponentManifest,Test-Deployment,Install-Managed,Remove-Managed,Recover-Managed,Invoke-WithLock
+Export-ModuleMember -Function Assert-NoLinks,Resolve-ManagedPath,Convert-InventoryProfile,Test-ComponentManifest,Test-Deployment,Install-Managed,Remove-Managed,Backup-Managed,Restore-Managed,Backup-FixtureSaves,Recover-Managed,Invoke-WithLock

@@ -1,9 +1,11 @@
 [CmdletBinding(SupportsShouldProcess=$true,ConfirmImpact='Medium')]
 param(
-    [ValidateSet('Status','Verify','Install','Enable','Disable','Recover','Uninstall','Test','Help')]
+    [ValidateSet('Status','Verify','Install','Enable','Disable','Backup','Restore','BackupGameSaves','Recover','Uninstall','Test','Help')]
     [string]$Action='Status',
     [ValidateSet('Rampage','Vanilla')][string]$Profile='Rampage',
-    [string]$FixtureRoot
+    [string]$FixtureRoot,
+    [string]$BackupPath,
+    [switch]$Replace
 )
 $ErrorActionPreference='Stop'
 $root=Split-Path -Parent $PSScriptRoot
@@ -27,8 +29,8 @@ function Verify-Staged {
     }
     'Local hashes establish consistency, not authenticity.'
 }
-if ($Action -eq 'Help') { 'Actions: Status Verify Install Enable Disable Recover Uninstall Test Help. Use -FixtureRoot only for isolated test data. Real-game deployment is blocked.'; return }
-if ($Action -eq 'Test') { if ($PSCmdlet.ShouldProcess('isolated fixtures','Run integrated test suite')) { & (Join-Path $PSScriptRoot 'Test-Mods.ps1') }; return }
+if ($Action -eq 'Help') { 'Actions: Status Verify Install Enable Disable Backup Restore BackupGameSaves Recover Uninstall Test Help. Use -FixtureRoot only for isolated test data. Real-game deployment is blocked; real save location is unverified.'; return }
+if ($Action -eq 'Test') { if ($PSCmdlet.ShouldProcess('isolated fixtures','Run shared-engine and integrated tests')) { & (Join-Path $PSScriptRoot 'Test-SharedEngine.ps1'); & (Join-Path $PSScriptRoot 'Test-Mods.ps1') }; return }
 if (!$FixtureRoot) {
     if ($Action -eq 'Status') {
         "Selected profile: $Profile"; 'Active profile: not established for actual game; deployment is BLOCKED.'
@@ -40,6 +42,7 @@ if (!$FixtureRoot) {
         'Runtime compatibility: UNVERIFIED. Disabled managed mods do not establish a clean game.'; return
     }
     if ($Action -eq 'Verify') { Verify-Staged; 'Actual deployment: BLOCKED. Runtime compatibility: UNVERIFIED.'; return }
+    if ($Action -eq 'BackupGameSaves') { throw 'BLOCKED: GTA V Enhanced save location has not been verified on this machine.' }
     throw 'BLOCKED: actual game deployment and execution are prohibited pending security review.'
 }
 $fixture=[IO.Path]::GetFullPath($FixtureRoot)
@@ -73,6 +76,9 @@ switch ($Action) {
         elseif ($PSCmdlet.ShouldProcess($target,'Enable isolated Rampage profile')) { Install-Managed $manifest $source $target $state }
     }
     { $_ -in 'Disable','Uninstall' } { if ($PSCmdlet.ShouldProcess($target,'Disable isolated managed components')) { Remove-Managed $manifest $source $target $state } }
+    'Backup' { if ($PSCmdlet.ShouldProcess($target,'Back up isolated managed components')) { Backup-Managed $manifest $source $target $state } }
+    'Restore' { if ($PSCmdlet.ShouldProcess($target,'Restore isolated configuration data')) { Restore-Managed $manifest $source $target $state -BackupPath $BackupPath -Replace:$Replace } }
+    'BackupGameSaves' { if ($PSCmdlet.ShouldProcess((Join-Path $fixture 'Save Fixtures'),'Back up isolated fixture saves')) { Backup-FixtureSaves (Join-Path $fixture 'Save Fixtures') $state } }
     'Recover' { if ($PSCmdlet.ShouldProcess($target,'Recover isolated transaction')) { Recover-Managed $manifest $source $target $state } }
     default { throw "Unsupported action: $Action" }
 }
