@@ -1,6 +1,9 @@
 $ErrorActionPreference='Stop'
 $root=Split-Path -Parent $PSScriptRoot
-Import-Module (Join-Path $PSScriptRoot 'ModManager.psm1') -Force -DisableNameChecking
+$modulePath=Join-Path $PSScriptRoot 'ModManager.psm1'
+$module=@(Import-Module $modulePath -Force -DisableNameChecking -PassThru | Where-Object { $_.Path -eq $modulePath })
+if ($module.Count -ne 1) { throw "Expected exactly one module instance from $modulePath; found $($module.Count)." }
+$module=$module[0]
 $dir=Join-Path (Join-Path $root 'Engine Tests') ('managed-route-'+[guid]::NewGuid().ToString('N'))
 $source=Join-Path $dir 'Components'; $target=Join-Path $dir 'Game'; $state=Join-Path $dir 'State'
 New-Item -ItemType Directory -Path $source,$target,$state -Force | Out-Null
@@ -25,7 +28,6 @@ Check 'repeat disable and re-enable restores settings' { if ((Invoke-ManagedRout
 Check 'recover and uninstall through common route' { if ((Invoke-ManagedRoute $m $source $target $state Recover) -ne 'no transaction') { throw 'unexpected journal' }; if ((Invoke-ManagedRoute $m $source $target $state Uninstall) -ne 'disabled') { throw 'uninstall failed' } }
 
 # Pure production guard tests, with synthetic metadata only.
-$module=Get-Module ModManager
 $pending=Get-Content -LiteralPath (Join-Path $root 'Manifests\DeploymentApproval.json') -Raw | ConvertFrom-Json
 $pending.approved=$false
 Check 'authorization cannot override pending review' { Expect 'review is incomplete' { & $module { param($p) Assert-ReviewedDeploymentPolicy $p Enable $true } $pending } }
