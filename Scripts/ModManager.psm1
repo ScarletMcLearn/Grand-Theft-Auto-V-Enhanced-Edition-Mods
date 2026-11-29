@@ -400,7 +400,7 @@ function Restore-Managed($Manifest,[string]$SourceRoot,[string]$Target,[string]$
     } -Target $Target
 }
 function Backup-FixtureSaves([string]$SaveRoot,[string]$StateRoot,[switch]$WhatIf) {
-    Assert-FixturePath $SaveRoot; Assert-ManagedRole $StateRoot 'State'
+    Assert-FixturePath $SaveRoot; Assert-FixturePath $StateRoot
     $save=[IO.Path]::GetFullPath($SaveRoot).TrimEnd('\'); $state=[IO.Path]::GetFullPath($StateRoot).TrimEnd('\')
     if ($save -eq $state -or $save.StartsWith($state+'\',[StringComparison]::OrdinalIgnoreCase) -or $state.StartsWith($save+'\',[StringComparison]::OrdinalIgnoreCase)) { throw 'Save and state directories must not overlap.' }
     $files=@(Get-ChildItem -LiteralPath $save -File -Force | Where-Object { $_.Name -match '^SGTA5[0-9]{4}$' })
@@ -544,9 +544,17 @@ function Recover-Managed($Manifest,[string]$SourceRoot,[string]$Target,[string]$
 
 # Actual-game operations use the same engine, with exact paths and a fail-closed
 # reviewed policy. No caller-supplied target or force flag can enter this scope.
+function Assert-NoGameProcessNames([string[]]$Names) {
+    $running=@($Names | Where-Object { $_ -match '(?i)^(GTA5|PlayGTAV|GTAVLauncher|Rockstar|SocialClub)' })
+    if ($running.Count) { throw "BLOCKED: close game and launcher processes: $($running -join ', ')" }
+}
 function Assert-ClosedGame {
-    $running=@(Get-Process -ErrorAction Stop | Where-Object { $_.ProcessName -match '(?i)^(GTA5|PlayGTAV|GTAVLauncher|Rockstar|SocialClub)' })
-    if ($running.Count) { throw "BLOCKED: close game and launcher processes: $($running.ProcessName -join ', ')" }
+    $names=@(Get-Process -ErrorAction Stop | Select-Object -ExpandProperty ProcessName)
+    Assert-NoGameProcessNames $names
+}
+function Assert-ReviewedDeploymentPolicy($policy,[string]$Action,[bool]$AuthorizeDeployment) {
+    if ($policy.schema -ne 1 -or $policy.approved -isnot [bool] -or !$policy.approved -or !$policy.securityEvidence -or !$policy.compatibilityEvidence -or !$policy.componentEvidence -or $policy.gameVersion -ne '1.0.1013.20' -or $policy.executableSha256 -notmatch '^[0-9a-fA-F]{64}$' -or $policy.inventorySha256 -notmatch '^[0-9a-fA-F]{64}$' -or $policy.profileSha256 -notmatch '^[0-9a-fA-F]{64}$' -or $policy.signerThumbprint -notmatch '^[0-9a-fA-F]{40,64}$') { throw 'BLOCKED: independent security, authenticity and exact-build compatibility review is incomplete.' }
+    if ($Action -notin @('Status','Verify') -and !$AuthorizeDeployment) { throw 'BLOCKED: explicit deployment authorization is required.' }
 }
 function Get-ActualSaveProfile([string]$StateRoot) {
     $record=Join-Path $StateRoot 'verified-save-profile.json'; Assert-NoLinks $record
@@ -563,10 +571,8 @@ function Get-ActualSaveProfile([string]$StateRoot) {
     return $save
 }
 function Get-ActualSaveEntries([string]$Save) {
-    $files=@(Get-ChildItem -LiteralPath $Save -File -Force -ErrorAction Stop | Where-Object { $_.Name -match '^SGTA5[0-9]{4}(\.bak)? Assert-NoLinks,Resolve-ManagedPath,Convert-InventoryProfile,Test-ComponentManifest,Test-Deployment,Install-Managed,Remove-Managed,Backup-Managed,Get-ManagedBackupStatus,Restore-Managed,Backup-FixtureSaves,Recover-Managed,Invoke-WithLock
- })
-    if (!@($files | Where-Object { $_.Name -match '^SGTA5[0-9]{4} Assert-NoLinks,Resolve-ManagedPath,Convert-InventoryProfile,Test-ComponentManifest,Test-Deployment,Install-Managed,Remove-Managed,Backup-Managed,Get-ManagedBackupStatus,Restore-Managed,Backup-FixtureSaves,Recover-Managed,Invoke-WithLock
- }).Count) { throw 'BLOCKED: no recognized Story Mode saves in the configured profile.' }
+    $files=@(Get-ChildItem -LiteralPath $Save -File -Force -ErrorAction Stop | Where-Object { $_.Name -match '^SGTA5[0-9]{4}(\.bak)?$' })
+    if (!@($files | Where-Object { $_.Name -match '^SGTA5[0-9]{4}$' }).Count) { throw 'BLOCKED: no recognized Story Mode saves in the configured profile.' }
     foreach($f in $files) { Assert-NoLinks $f.FullName; [pscustomobject]@{name=$f.Name;sha256=(Get-Hash $f.FullName)} }
 }
 function Backup-ActualSaves([string]$StateRoot,[switch]$WhatIf) {
@@ -618,8 +624,7 @@ function Assert-ActualSafety($Context) {
     $exe=Join-Path $Context.Target 'GTA5_Enhanced.exe'; Assert-NoLinks $exe
     $sig=Get-AuthenticodeSignature -LiteralPath $exe
     if ($sig.Status -ne 'Valid' -or !$sig.SignerCertificate -or $sig.SignerCertificate.Thumbprint -ne $Context.Policy.signerThumbprint -or (Get-Item -LiteralPath $exe).VersionInfo.FileVersion -ne $Context.Policy.gameVersion -or (Get-Hash $exe) -ne $Context.Policy.executableSha256) { throw 'BLOCKED: game version, signer or reviewed executable hash mismatch.' }
-    foreach($file in @(Get-ChildItem -LiteralPath $Context.Target -File -Force | Where-Object { $_.Name -match '(?i)\.asi$|^scripthook|^(dsound|version|dinput8|xinput1_4|socialclub|rune64)\.dll Assert-NoLinks,Resolve-ManagedPath,Convert-InventoryProfile,Test-ComponentManifest,Test-Deployment,Install-Managed,Remove-Managed,Backup-Managed,Get-ManagedBackupStatus,Restore-Managed,Backup-FixtureSaves,Recover-Managed,Invoke-WithLock
- })) {
+    foreach($file in @(Get-ChildItem -LiteralPath $Context.Target -File -Force | Where-Object { $_.Name -match '(?i)\.asi$|^scripthook|^(dsound|version|dinput8|xinput1_4|socialclub|rune64)\.dll$' })) {
         Assert-NoLinks $file.FullName
         if (@($Context.Manifest.files | Where-Object { $_.destination -eq $file.Name }).Count) { continue } # engine handles ownership and collisions
         $hash=Get-Hash $file.FullName
@@ -669,6 +674,7 @@ function Invoke-ManagedRoute($Manifest,[string]$SourceRoot,[string]$Target,[stri
     }
 }
 function Invoke-ActualGameAction([string]$Action,[string]$Profile='Rampage',[string]$BackupPath,[int]$BackupChoice=0,[switch]$Replace,[switch]$AuthorizeDeployment,[switch]$WhatIf) {
+    if ($Action -notin @('Status','Verify','Install','Enable','Disable','Backup','Restore','BackupGameSaves','Recover','Uninstall') -or $Profile -notin @('Vanilla','Rampage')) { throw 'BLOCKED: unsupported action or profile.' }
     $root=[IO.Path]::GetFullPath((Split-Path -Parent $PSScriptRoot)).TrimEnd('\')
     if ($root -ine $script:ActualRoot) {
         if ($Action -eq 'BackupGameSaves') { throw 'BLOCKED: GTA V Enhanced save location has not been verified on this machine.' }
@@ -680,12 +686,7 @@ function Invoke-ActualGameAction([string]$Action,[string]$Profile='Rampage',[str
     $policyPath=Join-Path $root 'Manifests\DeploymentApproval.json'; Assert-NoLinks $policyPath
     if (!(Test-Path -LiteralPath $policyPath -PathType Leaf)) { throw 'BLOCKED: deployment review record missing.' }
     $policy=Get-Content -LiteralPath $policyPath -Raw | ConvertFrom-Json
-    if ($policy.schema -ne 1 -or $policy.approved -isnot [bool] -or !$policy.approved -or !$policy.securityEvidence -or !$policy.compatibilityEvidence -or !$policy.componentEvidence -or $policy.gameVersion -ne '1.0.1013.20' -or $policy.executableSha256 -notmatch '^[0-9a-fA-F]{64} Assert-NoLinks,Resolve-ManagedPath,Convert-InventoryProfile,Test-ComponentManifest,Test-Deployment,Install-Managed,Remove-Managed,Backup-Managed,Get-ManagedBackupStatus,Restore-Managed,Backup-FixtureSaves,Recover-Managed,Invoke-WithLock
- -or $policy.inventorySha256 -notmatch '^[0-9a-fA-F]{64} Assert-NoLinks,Resolve-ManagedPath,Convert-InventoryProfile,Test-ComponentManifest,Test-Deployment,Install-Managed,Remove-Managed,Backup-Managed,Get-ManagedBackupStatus,Restore-Managed,Backup-FixtureSaves,Recover-Managed,Invoke-WithLock
- -or $policy.profileSha256 -notmatch '^[0-9a-fA-F]{64} Assert-NoLinks,Resolve-ManagedPath,Convert-InventoryProfile,Test-ComponentManifest,Test-Deployment,Install-Managed,Remove-Managed,Backup-Managed,Get-ManagedBackupStatus,Restore-Managed,Backup-FixtureSaves,Recover-Managed,Invoke-WithLock
- -or $policy.signerThumbprint -notmatch '^[0-9a-fA-F]{40,64} Assert-NoLinks,Resolve-ManagedPath,Convert-InventoryProfile,Test-ComponentManifest,Test-Deployment,Install-Managed,Remove-Managed,Backup-Managed,Get-ManagedBackupStatus,Restore-Managed,Backup-FixtureSaves,Recover-Managed,Invoke-WithLock
-) { throw 'BLOCKED: independent security, authenticity and exact-build compatibility review is incomplete.' }
-    if ($Action -notin @('Status','Verify') -and !$AuthorizeDeployment) { throw 'BLOCKED: explicit deployment authorization is required.' }
+    Assert-ReviewedDeploymentPolicy $policy $Action ([bool]$AuthorizeDeployment)
     $inventoryPath=Join-Path $root 'Manifests\Components.json'; $profilePath=Join-Path $root 'Profiles\Rampage.json'
     Assert-NoLinks $inventoryPath; Assert-NoLinks $profilePath
     if ((Get-Hash $inventoryPath) -ne $policy.inventorySha256 -or (Get-Hash $profilePath) -ne $policy.profileSha256) { throw 'BLOCKED: inventory or profile is not the reviewed revision.' }
@@ -693,10 +694,14 @@ function Invoke-ActualGameAction([string]$Action,[string]$Profile='Rampage',[str
     foreach($f in $manifest.files) {
         if (!$f.source.StartsWith('Components\',[StringComparison]::OrdinalIgnoreCase)) { throw 'BLOCKED: source outside component inventory.' }
         $f.source=$f.source.Substring('Components\'.Length)
-        if ($f.destination -match '(?i)(^|\\)(version|socialclub|rune64|battleye|beclient[^\\]*)\.dll Assert-NoLinks,Resolve-ManagedPath,Convert-InventoryProfile,Test-ComponentManifest,Test-Deployment,Install-Managed,Remove-Managed,Backup-Managed,Get-ManagedBackupStatus,Restore-Managed,Backup-FixtureSaves,Recover-Managed,Invoke-WithLock
- -or $f.destination -match '(?i)\.exe Assert-NoLinks,Resolve-ManagedPath,Convert-InventoryProfile,Test-ComponentManifest,Test-Deployment,Install-Managed,Remove-Managed,Backup-Managed,Get-ManagedBackupStatus,Restore-Managed,Backup-FixtureSaves,Recover-Managed,Invoke-WithLock
-) { throw 'BLOCKED: protected game destination.' }
+        $allowedRoot=@('dinput8.dll','ScriptHookV.dll','xinput1_4.dll','Rampage.asi','DirectStorageFix.asi')
+        $allowedPlugin=@('RampageFiles\Plugins\fmod.dll','RampageFiles\Plugins\fmodstudio.dll')
+        $isData=$f.destination -match '^RampageFiles\\(Hotkeys\.json|Settings\.json|Favourite Vehicles\\VehicleData\.json|IPLS\\ExampleSet\.xml|Language\\Example\.xml|Lists\\(AddonVehicles\.txt|ClothingDb\.xml|ClothingPropsDb\.xml|IPLList\.xml|ObjectList\.txt|PedAnimList\.txt|Scenarios\.txt)|Textures\\(Animated|Textures)\.ytd)$'
+        if ($f.destination -notin $allowedRoot -and $f.destination -notin $allowedPlugin -and !$isData) { throw "BLOCKED: destination outside reviewed mod scope: $($f.destination)" }
+        if ($f.mutable -and (!$isData -or [IO.Path]::GetExtension($f.destination) -notin @('.json','.xml','.ini','.txt'))) { throw 'BLOCKED: non-data component cannot be mutable.' }
     }
+    $allowedDirs=@('RampageFiles\Logs','RampageFiles\Map Mods\AutoLoad','RampageFiles\Saved Loadouts','RampageFiles\Saved Outfits','RampageFiles\Saved Teleports','RampageFiles\Saved Vehicles','RampageFiles\Sounds','RampageFiles\Spooner\INI','RampageFiles\Spooner\JSON','RampageFiles\Spooner\XML')
+    foreach($dir in @(Get-ManifestDirectories $manifest)) { if ($dir -notin $allowedDirs) { throw "BLOCKED: unexpected directory: $dir" } }
     $context=@{Source=(Join-Path $root 'Components');Target=$script:ActualTarget;State=$state;Backups=(Join-Path $root 'Backups\Managed');Policy=$policy;PolicyPath=$policyPath;PolicyHash=(Get-Hash $policyPath);InventoryPath=$inventoryPath;ProfilePath=$profilePath;Manifest=$manifest;Action=$Action;Profile=$Profile}
     Assert-ActualSafety $context
     $script:ActualContext=$context

@@ -23,4 +23,17 @@ Check 'backup and restore through common route' { $settings=Join-Path $target 'R
 Check 'disable preserves generated data and unrelated files' { $data=Join-Path $target 'RampageFiles\Map Mods\AutoLoad\mine.xml'; Set-Content -LiteralPath $data -Value '<fixture/>'; if ((Invoke-ManagedRoute $m $source $target $state Disable) -ne 'disabled') { throw 'disable failed' }; foreach($file in $m.files){if (Test-Path -LiteralPath (Join-Path $target $file.destination)) { throw 'managed file remains' }}; if ((Get-Content -LiteralPath $data) -ne '<fixture/>' -or (Get-Content -LiteralPath (Join-Path $target 'unrelated.txt')) -ne 'preserve') { throw 'data lost' } }
 Check 'repeat disable and re-enable restores settings' { if ((Invoke-ManagedRoute $m $source $target $state Disable) -ne 'disabled') { throw 'repeat disable failed' }; Invoke-ManagedRoute $m $source $target $state Enable | Out-Null; if ((Get-Content -LiteralPath (Join-Path $target 'RampageFiles\Settings.json')) -ne 'custom') { throw 'settings lost' } }
 Check 'recover and uninstall through common route' { if ((Invoke-ManagedRoute $m $source $target $state Recover) -ne 'no transaction') { throw 'unexpected journal' }; if ((Invoke-ManagedRoute $m $source $target $state Uninstall) -ne 'disabled') { throw 'uninstall failed' } }
+
+# Pure production guard tests, with synthetic metadata only.
+$module=Get-Module ModManager
+$pending=Get-Content -LiteralPath (Join-Path $root 'Manifests\DeploymentApproval.json') -Raw | ConvertFrom-Json
+$pending.approved=$false
+Check 'authorization cannot override pending review' { Expect 'review is incomplete' { & $module { param($p) Assert-ReviewedDeploymentPolicy $p Enable $true } $pending } }
+$synthetic=[pscustomobject]@{schema=1;approved=$true;gameVersion='1.0.1013.20';executableSha256=('a'*64);inventorySha256=('b'*64);profileSha256=('c'*64);signerThumbprint=('d'*40);securityEvidence='synthetic';compatibilityEvidence='synthetic';componentEvidence='synthetic'}
+Check 'review metadata alone is not mutation authorization' { Expect 'explicit deployment authorization' { & $module { param($p) Assert-ReviewedDeploymentPolicy $p Enable $false } $synthetic } }
+Check 'unsupported build rejected' { $synthetic.gameVersion='0.0'; try { Expect 'review is incomplete' { & $module { param($p) Assert-ReviewedDeploymentPolicy $p Enable $true } $synthetic } } finally { $synthetic.gameVersion='1.0.1013.20' } }
+Check 'running game is rejected by process guard' { Expect 'close game and launcher' { & $module { Assert-NoGameProcessNames @('notepad','GTA5_Enhanced') } } }
+Check 'unrelated processes accepted by process guard' { & $module { Assert-NoGameProcessNames @('notepad','pwsh') } }
+Check 'archive directory classification' { $inv=Get-Content -LiteralPath (Join-Path $root 'Manifests\Components.json') -Raw | ConvertFrom-Json; $profile=Get-Content -LiteralPath (Join-Path $root 'Profiles\Rampage.json') -Raw | ConvertFrom-Json; $m2=Convert-InventoryProfile $inv $profile; if (@($m2.directories).Count -ne 10 -or @($m2.files).Count -ne 21) { throw 'inventory classification mismatch' } }
+
 "TOTAL ROUTE PASS $count"
