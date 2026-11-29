@@ -119,12 +119,18 @@ function Get-State([string]$StateRoot) {
     if (Test-Path -LiteralPath $path) { return Get-Content -LiteralPath $path -Raw | ConvertFrom-Json }
     return $null
 }
+function Assert-NoTransactionArtifacts([string]$StateRoot) {
+    foreach ($name in @('journal.json','journal.pending.json','journal.next.json','deployment.pending.json')) {
+        $path=Join-Path $StateRoot $name; Assert-NoLinks $path
+        if (Get-Item -LiteralPath $path -Force -ErrorAction SilentlyContinue) { throw "Interrupted transaction: unresolved artifact requires recovery: $path" }
+    }
+}
 function Test-Deployment($Manifest,[string]$Target,[string]$StateRoot) {
     Assert-FixturePath $Target; Assert-FixturePath $StateRoot
-    if (Test-Path -LiteralPath (Join-Path $StateRoot 'journal.json')) { throw 'Interrupted transaction requires manual recovery.' }
+    Assert-NoTransactionArtifacts $StateRoot
     $state=Get-State $StateRoot
     if (!$state) { foreach($f in $Manifest.files) { $p=Resolve-ManagedPath $Target $f.destination; if (Test-Path -LiteralPath $p) { throw "Disabled state has leftover or conflicting file: $p" } }; return 'disabled' }
-    if (-not $state.PSObject.Properties['schema'] -or -not $state.PSObject.Properties['files'] -or $state.schema -ne 1 -or @($state.files).Count -ne @($Manifest.files).Count) { throw 'Deployment ledger incomplete or invalid.' }
+    if (-not $state.PSObject.Properties['schema'] -or -not $state.PSObject.Properties['files'] -or -not $state.PSObject.Properties['target'] -or -not $state.PSObject.Properties['manifest'] -or $state.schema -ne 2 -or $state.target -ne [IO.Path]::GetFullPath($Target) -or $state.manifest -ne (Get-ManifestIdentity $Manifest) -or @($state.files).Count -ne @($Manifest.files).Count) { throw 'Deployment ledger incomplete or invalid.' }
     foreach ($f in $Manifest.files) {
         $matches=@($state.files | Where-Object { $_.destination -eq $f.destination })
         if ($matches.Count -ne 1) { throw 'Deployment ledger incomplete or duplicate.' }
@@ -140,27 +146,27 @@ function Install-Managed($Manifest,[string]$SourceRoot,[string]$Target,[string]$
     for($i=0;$i -lt $paths.Count;$i++){for($j=$i+1;$j -lt $paths.Count;$j++){if($paths[$i] -eq $paths[$j] -or $paths[$i].StartsWith($paths[$j]+'\',[StringComparison]::OrdinalIgnoreCase) -or $paths[$j].StartsWith($paths[$i]+'\',[StringComparison]::OrdinalIgnoreCase)){throw 'Source, target, and state paths must not overlap.'}}}
     Assert-NoLinks $SourceRoot; Assert-NoLinks $Target; Assert-NoLinks $StateRoot
     $null=Test-ComponentManifest $Manifest $SourceRoot
-    if (Test-Path -LiteralPath (Join-Path $StateRoot 'journal.json')) { throw 'Interrupted transaction requires manual recovery.' }
+    Assert-NoTransactionArtifacts $StateRoot
     if (Get-State $StateRoot) { return Test-Deployment $Manifest $Target $StateRoot }
     foreach ($f in $Manifest.files) { $dst=Resolve-ManagedPath $Target $f.destination; if (Test-Path -LiteralPath $dst) { throw "Destination collision: $dst" } }
     if ($WhatIf) { return 'Would install managed files.' }
     Invoke-WithLock $StateRoot {
-        if (Test-Path -LiteralPath (Join-Path $StateRoot 'journal.json')) { throw 'Interrupted transaction requires manual recovery.' }
+        Assert-NoTransactionArtifacts $StateRoot
         $null=Test-ComponentManifest $Manifest $SourceRoot
         if (Get-State $StateRoot) { throw 'Deployment changed during preparation.' }
         foreach ($f in $Manifest.files) { if (Test-Path -LiteralPath (Resolve-ManagedPath $Target $f.destination)) { throw 'Destination collision during preparation.' } }
         $plan=@(foreach ($f in $Manifest.files) {
-            $src=Resolve-ManagedPath $SourceRoot $f.source
+            $src=Resolve-ManagedPath $SourceRoot $f.source; $expectedHash=$f.hash
             if (Test-Mutable $f) {
                 if ([IO.Path]::GetExtension($f.destination) -notin @('.json','.xml','.ini','.txt')) { throw "Unsafe mutable file type: $($f.destination)" }
                 $backupRoot=Join-Path $StateRoot 'Backups'; Assert-NoLinks $backupRoot
                 $candidates=@(Get-ChildItem -LiteralPath $backupRoot -Directory -ErrorAction SilentlyContinue | Sort-Object Name -Descending)
                 $latest=$null
                 foreach($candidate in $candidates) { if (Test-CompleteBackup $candidate.FullName $Manifest $Target) { $latest=$candidate; break }; throw "Incomplete newer backup requires manual review: $($candidate.FullName)" }
-                if ($latest) { $saved=Resolve-ManagedPath $latest.FullName $f.destination; if (Test-Path -LiteralPath $saved -PathType Leaf) { $src=$saved } }
+                if ($latest) { $saved=Resolve-ManagedPath $latest.FullName $f.destination; if (Test-Path -LiteralPath $saved -PathType Leaf) { $backupIndex=Get-Content -LiteralPath (Join-Path $latest.FullName 'backup-complete.json') -Raw | ConvertFrom-Json; $matches=@($backupIndex.files | Where-Object { $_.path -eq $f.destination }); if ($matches.Count -ne 1) { throw "Invalid backup entry: $($f.destination)" }; $src=$saved; $expectedHash=$matches[0].hash } }
             }
             $actualHash=Get-Hash $src
-            if (-not (Test-Mutable $f) -and $actualHash -ne $f.hash) { throw "Immutable source changed: $src" }
+            if ($actualHash -ne $expectedHash) { throw "Source changed after verification: $src" }
             [pscustomobject]@{destination=$f.destination;source=$src;hash=$actualHash}
         })
         $journal=Join-Path $StateRoot 'journal.json'
@@ -181,7 +187,7 @@ function Install-Managed($Manifest,[string]$SourceRoot,[string]$Target,[string]$
             }
             $ledger=Join-Path $StateRoot 'deployment.json'
             $temporary=Join-Path $StateRoot 'deployment.pending.json'
-            @{schema=1;files=@($Manifest.files | ForEach-Object { @{destination=$_.destination;hash=$_.hash} })} | ConvertTo-Json -Depth 8 | Set-Content -LiteralPath $temporary -Encoding UTF8
+            @{schema=2;target=[IO.Path]::GetFullPath($Target);manifest=(Get-ManifestIdentity $Manifest);files=@($Manifest.files | ForEach-Object { @{destination=$_.destination;hash=$_.hash} })} | ConvertTo-Json -Depth 8 | Set-Content -LiteralPath $temporary -Encoding UTF8
             Move-Item -LiteralPath $temporary -Destination $ledger
             $committed=$true
             Remove-Item -LiteralPath $journal
@@ -202,12 +208,12 @@ function Remove-Managed($Manifest,[string]$SourceRoot,[string]$Target,[string]$S
     $paths=@($SourceRoot,$Target,$StateRoot) | ForEach-Object { [IO.Path]::GetFullPath($_).TrimEnd('\') }
     for($i=0;$i -lt $paths.Count;$i++){for($j=$i+1;$j -lt $paths.Count;$j++){if($paths[$i] -eq $paths[$j] -or $paths[$i].StartsWith($paths[$j]+'\',[StringComparison]::OrdinalIgnoreCase) -or $paths[$j].StartsWith($paths[$i]+'\',[StringComparison]::OrdinalIgnoreCase)){throw 'Source, target, and state paths must not overlap.'}}}
     $null=Test-ComponentManifest $Manifest $SourceRoot
-    if (Test-Path -LiteralPath (Join-Path $StateRoot 'journal.json')) { throw 'Interrupted transaction requires manual recovery.' }
+    Assert-NoTransactionArtifacts $StateRoot
     if (-not (Get-State $StateRoot)) { return Test-Deployment $Manifest $Target $StateRoot }
     $null=Test-Deployment $Manifest $Target $StateRoot
     if ($WhatIf) { return 'Would remove managed files.' }
     Invoke-WithLock $StateRoot {
-        if (Test-Path -LiteralPath (Join-Path $StateRoot 'journal.json')) { throw 'Interrupted transaction requires manual recovery.' }
+        Assert-NoTransactionArtifacts $StateRoot
         $null=Test-ComponentManifest $Manifest $SourceRoot
         if (-not (Get-State $StateRoot)) { return Test-Deployment $Manifest $Target $StateRoot }
         $null=Test-Deployment $Manifest $Target $StateRoot
@@ -278,6 +284,10 @@ function Recover-Managed($Manifest,[string]$SourceRoot,[string]$Target,[string]$
     for($i=0;$i -lt $paths.Count;$i++){for($k=$i+1;$k -lt $paths.Count;$k++){if($paths[$i] -eq $paths[$k] -or $paths[$i].StartsWith($paths[$k]+'\',[StringComparison]::OrdinalIgnoreCase) -or $paths[$k].StartsWith($paths[$i]+'\',[StringComparison]::OrdinalIgnoreCase)){throw 'Source, target, and state paths must not overlap.'}}}
     Invoke-WithLock $StateRoot {
         $null=Test-ComponentManifest $Manifest $SourceRoot
+        foreach ($name in @('journal.pending.json','journal.next.json','deployment.pending.json')) {
+            $artifact=Join-Path $StateRoot $name; Assert-NoLinks $artifact
+            if (Get-Item -LiteralPath $artifact -Force -ErrorAction SilentlyContinue) { throw "Ambiguous temporary transaction artifact; preserve for manual inspection: $artifact" }
+        }
         $journal=Join-Path $StateRoot 'journal.json'; Assert-NoLinks $journal
         if (-not (Test-Path -LiteralPath $journal -PathType Leaf)) { return 'no transaction' }
         try { $j=Get-Content -LiteralPath $journal -Raw | ConvertFrom-Json } catch { throw 'Invalid recovery journal.' }
@@ -312,7 +322,7 @@ function Recover-Managed($Manifest,[string]$SourceRoot,[string]$Target,[string]$
         }
         $state=Get-State $StateRoot
         if ($state) {
-            if (-not $state.PSObject.Properties['schema'] -or -not $state.PSObject.Properties['files'] -or $state.schema -ne 1 -or @($state.files).Count -ne @($Manifest.files).Count) { throw 'Invalid recovery deployment ledger.' }
+            if (-not $state.PSObject.Properties['schema'] -or -not $state.PSObject.Properties['files'] -or -not $state.PSObject.Properties['target'] -or -not $state.PSObject.Properties['manifest'] -or $state.schema -ne 2 -or $state.target -ne [IO.Path]::GetFullPath($Target) -or $state.manifest -ne (Get-ManifestIdentity $Manifest) -or @($state.files).Count -ne @($Manifest.files).Count) { throw 'Invalid recovery deployment ledger.' }
             foreach($f in $Manifest.files) { $entry=@($state.files | Where-Object { $_.destination -eq $f.destination }); if ($entry.Count -ne 1 -or $entry[0].hash -ne $f.hash) { throw 'Invalid recovery deployment ledger.' } }
         }
         # Check every path before changing any: never replace unexpected content.

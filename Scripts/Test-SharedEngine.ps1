@@ -23,6 +23,7 @@ Check 'duplicate destination' { $bad=@{schema=1;name='bad';files=@($manifest.fil
 Check 'dry run' { Install-Managed $manifest $src $dest $state -WhatIf; if (Test-Path -LiteralPath (Join-Path $dest 'test.txt')) { throw 'dry run wrote file' } }
 Check 'install and repeat' { Install-Managed $manifest $src $dest $state; Install-Managed $manifest $src $dest $state }
 Check 'ledger tampering' { $ledger=Join-Path $state 'deployment.json'; $original=Get-Content -LiteralPath $ledger -Raw; $changed=$original.Replace($hash,('0'*64)); Set-Content -LiteralPath $ledger -Value $changed; try { Expect 'ledger tampered' { Test-Deployment $manifest $dest $state } } finally { Set-Content -LiteralPath $ledger -Value $original } }
+Check 'ledger target identity tampering' { $ledger=Join-Path $state 'deployment.json'; $original=Get-Content -LiteralPath $ledger -Raw; $changed=$original | ConvertFrom-Json; $changed.target='G:\Games\Grand Theft Auto V Enhanced'; $changed | ConvertTo-Json -Depth 6 | Set-Content -LiteralPath $ledger; try { Expect 'ledger incomplete or invalid' { Test-Deployment $manifest $dest $state } } finally { Set-Content -LiteralPath $ledger -Value $original } }
 Check 'changed file detection' { Add-Content -LiteralPath (Join-Path $dest 'test.txt') -Value 'changed'; Expect 'Managed file changed' { Test-Deployment $manifest $dest $state } }
 Check 'exclusive lock' { Invoke-WithLock $state { Expect 'Another operation holds' { Invoke-WithLock $state { } } } }
 Check 'target lock independent of state' { Invoke-WithLock $state { Expect 'Another operation holds' { Invoke-WithLock (Join-Path $root 'Other State') { } -Target $dest } } -Target $dest }
@@ -58,6 +59,12 @@ $identity=& (Get-Module ModManager) { param($m) Get-ManifestIdentity $m } $manif
 $journal3=Join-Path $state3 'journal.json'
 function Write-TestJournal([string]$operation,[string]$backup) { $record=@{schema=1;id=[guid]::NewGuid().ToString('N');operation=$operation;target=[IO.Path]::GetFullPath($target3);manifest=$identity;completed=@('test.txt');files=@(@{destination='test.txt';hash=$hash})}; if ($backup) { $record.backup=$backup }; $record | ConvertTo-Json -Depth 6 | Set-Content -LiteralPath $journal3 }
 Check 'recovery production gate' { Expect 'Security gate' { Recover-Managed $manifest $src 'G:\Games\Grand Theft Auto V Enhanced' $state3 } }
+foreach ($artifactName in @('journal.pending.json','journal.next.json','deployment.pending.json')) {
+    Check "temporary artifact $artifactName is preserved" {
+        $artifact=Join-Path $state3 $artifactName; Set-Content -LiteralPath $artifact -Value 'incomplete evidence'
+        try { Expect 'Interrupted transaction' { Test-Deployment $manifest $target3 $state3 }; Expect 'Ambiguous temporary transaction artifact' { Recover-Managed $manifest $src $target3 $state3 }; if ((Get-Content -LiteralPath $artifact) -ne 'incomplete evidence') { throw 'artifact modified' } } finally { Remove-Item -LiteralPath $artifact }
+    }
+}
 Check 'interrupted installation before commit' { Write-TestJournal 'install' ''; Copy-Item -LiteralPath (Join-Path $src 'test.txt') -Destination (Join-Path $target3 'test.txt'); if ((Recover-Managed $manifest $src $target3 $state3) -ne 'recovered') { throw 'wrong recovery result' }; if ((Test-Path -LiteralPath (Join-Path $target3 'test.txt')) -or (Test-Path -LiteralPath $journal3)) { throw 'installation rollback incomplete' } }
 Check 'unknown partial file preserved for manual recovery' { Write-TestJournal 'install' ''; $j=Get-Content -LiteralPath $journal3 -Raw | ConvertFrom-Json; $j.completed=@(); $j | ConvertTo-Json -Depth 6 | Set-Content -LiteralPath $journal3; $p=Join-Path $target3 'test.txt'; Set-Content -LiteralPath $p -Value 'partial'; Expect 'cannot establish file ownership' { Recover-Managed $manifest $src $target3 $state3 }; if ((Get-Content -LiteralPath $p) -ne 'partial' -or !(Test-Path -LiteralPath $journal3)) { throw 'partial file or journal lost' }; Remove-Item -LiteralPath $p; Remove-Item -LiteralPath $journal3 }
 Check 'repeated recovery' { if ((Recover-Managed $manifest $src $target3 $state3) -ne 'no transaction') { throw 'wrong repeated result' } }
