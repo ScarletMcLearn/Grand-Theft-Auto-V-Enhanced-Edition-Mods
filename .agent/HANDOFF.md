@@ -13,6 +13,7 @@ Finish PR #1 merge/release preparation; retain actual deployment block unless in
 - Existing README says stale 106 test count / pre-merge candidate. Update release evidence after merge to user-provided 127 checks/run × 3, 26 staged files, and restrictions. Do not claim fresh tests.
 
 ## Next
-1. Mark PR ready and merge with normal GitHub rules; update permanent checkout to `master`, pull, compare `HEAD` with `origin/master`, clean status.
-2. Add concise release-readiness documentation; no source logic changes unless evidence identifies material defect.
-3. Verify operational launcher hashes/status, focused save discovery only, then report NO-GO with exact blockers and dry-run commands.
+1. PR merged normally. Permanent checkout switched/pulled to `master`; merge commit is `7bae671b877c79567195e3847e362a0fcf4c7768` and matched `origin/master` before documentation update.
+2. Added uncommitted `Documentation/RELEASE_READINESS.md`; it records evidence, exact security blockers, no-go status, commands, and future test checklist. No source logic changed; do not rerun regression solely for doc record.
+3. Launcher paths verified: all ten exist directly under `G:\Games`; their `%~dp0` routing reaches operational `Scripts\Manage-Mods.ps1`. Operational key files match source. No known save candidate had recognized saves; read-only `BackupGameSaves -WhatIf` blocked as intended.
+4. Commit/push only release-readiness documentation (never `.agent/HANDOFF.md`), then final source/remote match + clean check. Mark this handoff complete.
