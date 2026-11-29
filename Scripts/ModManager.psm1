@@ -254,6 +254,15 @@ function Backup-Managed($Manifest,[string]$SourceRoot,[string]$Target,[string]$S
         New-VerifiedSnapshot $Manifest $Target $StateRoot
     } -Target $Target
 }
+function Get-ManagedBackupStatus($Manifest,[string]$Target,[string]$StateRoot) {
+    Assert-FixturePath $Target; Assert-FixturePath $StateRoot
+    $base=Join-Path $StateRoot 'Backups'; Assert-NoLinks $base
+    $valid=[Collections.Generic.List[string]]::new(); $invalid=[Collections.Generic.List[string]]::new()
+    foreach($dir in @(Get-ChildItem -LiteralPath $base -Directory -ErrorAction SilentlyContinue | Sort-Object Name -Descending)) {
+        try { if (Test-CompleteBackup $dir.FullName $Manifest $Target) { $valid.Add($dir.FullName) } else { $invalid.Add($dir.FullName) } } catch { $invalid.Add($dir.FullName) }
+    }
+    [pscustomobject]@{ValidCount=$valid.Count;InvalidCount=$invalid.Count;Latest=if($valid.Count){$valid[0]}else{$null}}
+}
 function Restore-Managed($Manifest,[string]$SourceRoot,[string]$Target,[string]$StateRoot,[string]$BackupPath,[switch]$Replace,[switch]$WhatIf) {
     Assert-FixturePath $SourceRoot; Assert-FixturePath $Target; Assert-FixturePath $StateRoot
     $paths=@($SourceRoot,$Target,$StateRoot) | ForEach-Object { [IO.Path]::GetFullPath($_).TrimEnd('\') }
@@ -270,6 +279,7 @@ function Restore-Managed($Manifest,[string]$SourceRoot,[string]$Target,[string]$
     $files=@(foreach($entry in $record.files) {
         $relative=[string]$entry.path
         $isMutable=@($Manifest.files | Where-Object { $_.destination -eq $relative -and (Test-Mutable $_) }).Count -eq 1
+        if ($isMutable -and [IO.Path]::GetExtension($relative) -notin @('.json','.xml','.ini','.txt')) { throw "Unsafe mutable file type: $relative" }
         $isData=$relative -match '^RampageFiles\\(Saved Vehicles|Saved Outfits|Saved Loadouts|Saved Teleports|Spooner\\(INI|JSON|XML))\\' -and [IO.Path]::GetExtension($relative) -in @('.json','.xml','.ini','.txt')
         if ($isMutable -or $isData) { $src=Resolve-ManagedPath $snapshot $relative; $dst=Resolve-ManagedPath $Target $relative; if ((Test-Path -LiteralPath $dst) -and (Get-Hash $dst) -ne $entry.hash -and -not $Replace) { throw "Restore collision; replacement requires explicit authorization: $dst" }; [pscustomobject]@{source=$src;destination=$dst;hash=$entry.hash} }
     })
@@ -413,4 +423,4 @@ function Recover-Managed($Manifest,[string]$SourceRoot,[string]$Target,[string]$
         return 'recovered'
     } -Target $Target
 }
-Export-ModuleMember -Function Assert-NoLinks,Resolve-ManagedPath,Convert-InventoryProfile,Test-ComponentManifest,Test-Deployment,Install-Managed,Remove-Managed,Backup-Managed,Restore-Managed,Backup-FixtureSaves,Recover-Managed,Invoke-WithLock
+Export-ModuleMember -Function Assert-NoLinks,Resolve-ManagedPath,Convert-InventoryProfile,Test-ComponentManifest,Test-Deployment,Install-Managed,Remove-Managed,Backup-Managed,Get-ManagedBackupStatus,Restore-Managed,Backup-FixtureSaves,Recover-Managed,Invoke-WithLock

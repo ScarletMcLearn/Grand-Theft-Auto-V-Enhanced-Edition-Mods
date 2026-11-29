@@ -67,10 +67,11 @@ switch ($Action) {
         $active=Test-Deployment $manifest $target $state
         "Selected profile: $Profile"; "Active profile: $(if($active -eq 'enabled') {'Rampage'} else {'Vanilla'})"; "State: $active"
         foreach($component in $inventory.components) { "Component: $($component.name) $($component.version)" }
-        'Component integrity: fixture hashes match'; "Backup directories present: $(@(Get-ChildItem -LiteralPath (Join-Path $state 'Backups') -Directory -ErrorAction SilentlyContinue).Count) (not independently validated)"; 'Interrupted transaction: none detected.'
+        $backupStatus=Get-ManagedBackupStatus $manifest $target $state
+        'Component integrity: fixture hashes match'; "Verified backups: $($backupStatus.ValidCount); incomplete or invalid: $($backupStatus.InvalidCount); latest valid: $($backupStatus.Latest)"; 'Interrupted transaction: none detected.'
         'Actual deployment: BLOCKED; runtime compatibility: UNVERIFIED. Disabled managed mods do not establish a clean game.'
     }
-    'Verify' { $null=Test-ComponentManifest $manifest $source; "Fixture state: $(Test-Deployment $manifest $target $state)" }
+    'Verify' { $null=Test-ComponentManifest $manifest $source; $active=Test-Deployment $manifest $target $state; $backupStatus=Get-ManagedBackupStatus $manifest $target $state; if ($backupStatus.InvalidCount) { throw "Incomplete or invalid backups detected: $($backupStatus.InvalidCount)" }; "Fixture state: $active; verified backups: $($backupStatus.ValidCount)" }
     { $_ -in 'Install','Enable' } {
         if ($Profile -eq 'Vanilla') { if ($PSCmdlet.ShouldProcess($target,'Switch isolated profile to Vanilla')) { Remove-Managed $manifest $source $target $state } }
         elseif ($PSCmdlet.ShouldProcess($target,'Enable isolated Rampage profile')) { Install-Managed $manifest $source $target $state }
