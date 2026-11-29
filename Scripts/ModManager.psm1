@@ -27,7 +27,28 @@ function Resolve-ManagedPath([string]$Root,[string]$Relative) {
     return $p
 }
 function Get-Hash([string]$Path) { (Get-FileHash -LiteralPath $Path -Algorithm SHA256).Hash }
-function Test-Mutable($File) { return ($File.mutable -or $File.destination -ieq 'RampageFiles\Favourite Vehicles\VehicleData.json') }
+function Test-Mutable($File) { return $File.mutable }
+function Get-ManifestIdentity($Manifest) {
+    $items=@($Manifest.files | Sort-Object destination | ForEach-Object { [ordered]@{destination=$_.destination;hash=$_.hash;mutable=$_.mutable} })
+    $text=ConvertTo-Json -InputObject $items -Depth 5 -Compress
+    $sha=[Security.Cryptography.SHA256]::Create()
+    try { return [Convert]::ToHexString($sha.ComputeHash([Text.Encoding]::UTF8.GetBytes($text))) } finally { $sha.Dispose() }
+}
+function Test-CompleteBackup([string]$Snapshot,$Manifest,[string]$Target) {
+    Assert-NoLinks $Snapshot
+    $index=Join-Path $Snapshot 'backup-complete.json'; Assert-NoLinks $index
+    if (-not (Test-Path -LiteralPath $index -PathType Leaf)) { return $false }
+    $record=Get-Content -LiteralPath $index -Raw | ConvertFrom-Json
+    if ($record.schema -ne 1 -or $record.target -ne [IO.Path]::GetFullPath($Target) -or $record.manifest -ne (Get-ManifestIdentity $Manifest)) { throw "Backup identity mismatch: $Snapshot" }
+    $seen=[Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
+    foreach($item in $record.files) {
+        if (-not $seen.Add([string]$item.path) -or $item.hash -notmatch '^[a-fA-F0-9]{64}$') { throw "Invalid backup manifest: $Snapshot" }
+        $file=Resolve-ManagedPath $Snapshot $item.path
+        if (-not (Test-Path -LiteralPath $file -PathType Leaf) -or (Get-Hash $file) -ne $item.hash) { throw "Corrupted backup: $file" }
+    }
+    foreach($f in $Manifest.files) { if (-not $seen.Contains([string]$f.destination)) { throw "Incomplete backup manifest: $Snapshot" } }
+    return $true
+}
 function Convert-InventoryProfile($Inventory,$Profile) {
     if ($Inventory.schema -ne 1 -or $Profile.schema -ne 1 -or !$Profile.name -or $null -eq $Profile.components) { throw 'Invalid inventory or profile schema.' }
     $selected = @($Profile.components)
@@ -75,6 +96,7 @@ function Get-State([string]$StateRoot) {
 }
 function Test-Deployment($Manifest,[string]$Target,[string]$StateRoot) {
     Assert-FixturePath $Target; Assert-FixturePath $StateRoot
+    if (Test-Path -LiteralPath (Join-Path $StateRoot 'journal.json')) { throw 'Interrupted transaction requires manual recovery.' }
     $state=Get-State $StateRoot
     if (!$state) { foreach($f in $Manifest.files) { $p=Resolve-ManagedPath $Target $f.destination; if (Test-Path -LiteralPath $p) { throw "Disabled state has leftover or conflicting file: $p" } }; return 'disabled' }
     if (-not $state.PSObject.Properties['schema'] -or -not $state.PSObject.Properties['files'] -or $state.schema -ne 1 -or @($state.files).Count -ne @($Manifest.files).Count) { throw 'Deployment ledger incomplete or invalid.' }
@@ -112,7 +134,10 @@ function Install-Managed($Manifest,[string]$SourceRoot,[string]$Target,[string]$
                 if (Test-Mutable $f) {
                     if ([IO.Path]::GetExtension($f.destination) -notin @('.json','.xml','.ini','.txt')) { throw "Unsafe mutable file type: $($f.destination)" }
                     $backupRoot=Join-Path $StateRoot 'Backups'; Assert-NoLinks $backupRoot
-                    $latest=Get-ChildItem -LiteralPath $backupRoot -Directory -ErrorAction SilentlyContinue | Sort-Object Name -Descending | Select-Object -First 1
+                    $candidates=@(Get-ChildItem -LiteralPath $backupRoot -Directory -ErrorAction SilentlyContinue | Sort-Object Name -Descending)
+                    $latest=$null
+                    foreach($candidate in $candidates) { if (Test-CompleteBackup $candidate.FullName $Manifest $Target) { $latest=$candidate; break }; throw "Incomplete newer backup requires manual review: $($candidate.FullName)" }
+                    if (-not $latest -and $candidates.Count) { throw 'No complete backup available; manual review required.' }
                     if ($latest) { $saved=Resolve-ManagedPath $latest.FullName $f.destination; if (Test-Path -LiteralPath $saved -PathType Leaf) { $src=$saved } }
                 }
                 New-Item -ItemType Directory -Path (Split-Path -Parent $dst) -Force | Out-Null
@@ -178,6 +203,13 @@ function Remove-Managed($Manifest,[string]$SourceRoot,[string]$Target,[string]$S
             Copy-Item -LiteralPath $item.path -Destination $out
             if ((Get-Hash $out) -ne (Get-Hash $item.path)) { throw "Preservation failed: $($item.path)" }
         }
+        $backupFiles=@(foreach($item in $copies) { $out=Resolve-ManagedPath $snapshot $item.relative; [ordered]@{path=$item.relative;hash=(Get-Hash $out)} })
+        foreach($f in $Manifest.files) { if (-not (Test-Mutable $f) -and (Get-Hash (Resolve-ManagedPath $snapshot $f.destination)) -ne $f.hash) { throw "Immutable backup hash mismatch: $($f.destination)" } }
+        $backupRecord=[ordered]@{schema=1;target=[IO.Path]::GetFullPath($Target);manifest=(Get-ManifestIdentity $Manifest);files=$backupFiles}
+        $pending=Join-Path $snapshot 'backup-pending.json'; $complete=Join-Path $snapshot 'backup-complete.json'
+        $backupRecord | ConvertTo-Json -Depth 8 | Set-Content -LiteralPath $pending -Encoding UTF8
+        Move-Item -LiteralPath $pending -Destination $complete
+        if (-not (Test-CompleteBackup $snapshot $Manifest $Target)) { throw 'Backup did not complete.' }
         $removed=[Collections.Generic.List[string]]::new()
         try {
             foreach ($f in $Manifest.files) {

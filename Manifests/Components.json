@@ -60,7 +60,7 @@
           "source": "Components\\Rampage\\1.4E\\Rampage_Enhanced_1.0.1013.17\\RampageFiles\\Favourite Vehicles\\VehicleData.json",
           "destination": "RampageFiles\\Favourite Vehicles\\VehicleData.json",
           "sha256": "AFAF8BB92AC2A9E848168E751AB3F53C21944427DE6CB256924BE5920762F4F4",
-          "mutable": false
+          "mutable": true
         },
         {
           "source": "Components\\Rampage\\1.4E\\Rampage_Enhanced_1.0.1013.17\\RampageFiles\\IPLS\\ExampleSet.xml",
