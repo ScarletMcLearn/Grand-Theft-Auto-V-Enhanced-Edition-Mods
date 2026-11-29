@@ -27,6 +27,7 @@ function Resolve-ManagedPath([string]$Root,[string]$Relative) {
     return $p
 }
 function Get-Hash([string]$Path) { (Get-FileHash -LiteralPath $Path -Algorithm SHA256).Hash }
+function Test-Mutable($File) { return ($File.mutable -or $File.destination -ieq 'RampageFiles\Favourite Vehicles\VehicleData.json') }
 function Convert-InventoryProfile($Inventory,$Profile) {
     if ($Inventory.schema -ne 1 -or $Profile.schema -ne 1 -or !$Profile.name -or $null -eq $Profile.components) { throw 'Invalid inventory or profile schema.' }
     $selected = @($Profile.components)
@@ -76,13 +77,13 @@ function Test-Deployment($Manifest,[string]$Target,[string]$StateRoot) {
     Assert-FixturePath $Target; Assert-FixturePath $StateRoot
     $state=Get-State $StateRoot
     if (!$state) { foreach($f in $Manifest.files) { $p=Resolve-ManagedPath $Target $f.destination; if (Test-Path -LiteralPath $p) { throw "Disabled state has leftover or conflicting file: $p" } }; return 'disabled' }
-    if (@($state.files).Count -ne @($Manifest.files).Count) { throw 'Deployment ledger incomplete.' }
+    if (-not $state.PSObject.Properties['schema'] -or -not $state.PSObject.Properties['files'] -or $state.schema -ne 1 -or @($state.files).Count -ne @($Manifest.files).Count) { throw 'Deployment ledger incomplete or invalid.' }
     foreach ($f in $Manifest.files) {
         $matches=@($state.files | Where-Object { $_.destination -eq $f.destination })
         if ($matches.Count -ne 1) { throw 'Deployment ledger incomplete or duplicate.' }
         $p=Resolve-ManagedPath $Target $f.destination
         if (!(Test-Path -LiteralPath $p -PathType Leaf)) { throw "Managed file missing: $p" }
-        if (!$f.mutable -and ((Get-Hash $p) -ne $f.hash -or $matches[0].hash -ne $f.hash)) { throw "Managed file changed or ledger tampered: $p" }
+        if ($matches[0].hash -ne $f.hash -or (!(Test-Mutable $f) -and (Get-Hash $p) -ne $f.hash)) { throw "Managed file changed or ledger tampered: $p" }
     }
     return 'enabled'
 }
@@ -108,11 +109,17 @@ function Install-Managed($Manifest,[string]$SourceRoot,[string]$Target,[string]$
         try {
             foreach ($f in $Manifest.files) {
                 $src=Resolve-ManagedPath $SourceRoot $f.source; $dst=Resolve-ManagedPath $Target $f.destination
+                if (Test-Mutable $f) {
+                    if ([IO.Path]::GetExtension($f.destination) -notin @('.json','.xml','.ini','.txt')) { throw "Unsafe mutable file type: $($f.destination)" }
+                    $backupRoot=Join-Path $StateRoot 'Backups'; Assert-NoLinks $backupRoot
+                    $latest=Get-ChildItem -LiteralPath $backupRoot -Directory -ErrorAction SilentlyContinue | Sort-Object Name -Descending | Select-Object -First 1
+                    if ($latest) { $saved=Resolve-ManagedPath $latest.FullName $f.destination; if (Test-Path -LiteralPath $saved -PathType Leaf) { $src=$saved } }
+                }
                 New-Item -ItemType Directory -Path (Split-Path -Parent $dst) -Force | Out-Null
                 $out = [IO.File]::Open($dst,[IO.FileMode]::CreateNew,[IO.FileAccess]::Write,[IO.FileShare]::None)
                 $created.Add($dst)
                 try { $inputStream = [IO.File]::OpenRead($src); try { $inputStream.CopyTo($out); $out.Flush($true) } finally { $inputStream.Dispose() } } finally { $out.Dispose() }
-                if ((Get-Hash $dst) -ne $f.hash) { throw "Copy verification failed: $dst" }
+                if ((Get-Hash $dst) -ne (Get-Hash $src)) { throw "Copy verification failed: $dst" }
             }
             $ledger=Join-Path $StateRoot 'deployment.json'
             $temporary=Join-Path $StateRoot 'deployment.pending.json'
@@ -132,4 +139,63 @@ function Install-Managed($Manifest,[string]$SourceRoot,[string]$Target,[string]$
         'enabled'
     } -Target $Target
 }
-Export-ModuleMember -Function Assert-NoLinks,Resolve-ManagedPath,Convert-InventoryProfile,Test-ComponentManifest,Test-Deployment,Install-Managed,Invoke-WithLock
+function Remove-Managed($Manifest,[string]$SourceRoot,[string]$Target,[string]$StateRoot,[switch]$WhatIf) {
+    Assert-FixturePath $SourceRoot; Assert-FixturePath $Target; Assert-FixturePath $StateRoot
+    $paths=@($SourceRoot,$Target,$StateRoot) | ForEach-Object { [IO.Path]::GetFullPath($_).TrimEnd('\') }
+    for($i=0;$i -lt $paths.Count;$i++){for($j=$i+1;$j -lt $paths.Count;$j++){if($paths[$i] -eq $paths[$j] -or $paths[$i].StartsWith($paths[$j]+'\',[StringComparison]::OrdinalIgnoreCase) -or $paths[$j].StartsWith($paths[$i]+'\',[StringComparison]::OrdinalIgnoreCase)){throw 'Source, target, and state paths must not overlap.'}}}
+    $null=Test-ComponentManifest $Manifest $SourceRoot
+    if (Test-Path -LiteralPath (Join-Path $StateRoot 'journal.json')) { throw 'Interrupted transaction requires manual recovery.' }
+    if (-not (Get-State $StateRoot)) { return Test-Deployment $Manifest $Target $StateRoot }
+    $null=Test-Deployment $Manifest $Target $StateRoot
+    if ($WhatIf) { return 'Would remove managed files.' }
+    Invoke-WithLock $StateRoot {
+        if (Test-Path -LiteralPath (Join-Path $StateRoot 'journal.json')) { throw 'Interrupted transaction requires manual recovery.' }
+        $null=Test-ComponentManifest $Manifest $SourceRoot
+        if (-not (Get-State $StateRoot)) { return Test-Deployment $Manifest $Target $StateRoot }
+        $null=Test-Deployment $Manifest $Target $StateRoot
+        $dataDirs=@('RampageFiles\Saved Vehicles','RampageFiles\Saved Outfits','RampageFiles\Saved Loadouts','RampageFiles\Saved Teleports','RampageFiles\Spooner\INI','RampageFiles\Spooner\JSON','RampageFiles\Spooner\XML')
+        $copies=[Collections.Generic.List[object]]::new()
+        foreach ($f in $Manifest.files) {
+            $mutable=Test-Mutable $f
+            if ($mutable -and [IO.Path]::GetExtension($f.destination) -notin @('.json','.xml','.ini','.txt')) { throw "Unsafe mutable file type: $($f.destination)" }
+            $copies.Add([pscustomobject]@{relative=$f.destination;path=(Resolve-ManagedPath $Target $f.destination);mutable=$mutable})
+        }
+        foreach ($dir in $dataDirs) {
+            $path=Resolve-ManagedPath $Target $dir
+            if (-not (Test-Path -LiteralPath $path -PathType Container)) { continue }
+            foreach ($file in Get-ChildItem -LiteralPath $path -File -Recurse -Force) {
+                Assert-NoLinks $file.FullName
+                if ($file.Extension -notin @('.json','.xml','.ini','.txt')) { throw "Unsafe generated data file: $($file.FullName)" }
+                $rel=[IO.Path]::GetRelativePath($Target,$file.FullName)
+                $copies.Add([pscustomobject]@{relative=$rel;path=$file.FullName;mutable=$false})
+            }
+        }
+        $snapshot=Join-Path (Join-Path $StateRoot 'Backups') ((Get-Date -Format 'yyyyMMdd-HHmmss-fff')+'-'+[guid]::NewGuid().ToString('N'))
+        Assert-NoLinks $snapshot
+        foreach ($item in $copies) {
+            $out=Resolve-ManagedPath $snapshot $item.relative
+            New-Item -ItemType Directory -Path (Split-Path -Parent $out) -Force | Out-Null
+            Copy-Item -LiteralPath $item.path -Destination $out
+            if ((Get-Hash $out) -ne (Get-Hash $item.path)) { throw "Preservation failed: $($item.path)" }
+        }
+        $removed=[Collections.Generic.List[string]]::new()
+        try {
+            foreach ($f in $Manifest.files) {
+                $p=Resolve-ManagedPath $Target $f.destination
+                $backup=Resolve-ManagedPath $snapshot $f.destination
+                if ((Get-Hash $p) -ne (Get-Hash $backup)) { throw "Managed file changed during removal: $p" }
+                Remove-Item -LiteralPath $p -Force; $removed.Add($f.destination)
+            }
+            Remove-Item -LiteralPath (Join-Path $StateRoot 'deployment.json') -Force
+        } catch {
+            foreach ($relative in $removed) {
+                $p=Resolve-ManagedPath $Target $relative
+                if (Test-Path -LiteralPath $p) { throw "Rollback refused to overwrite: $p" }
+                Copy-Item -LiteralPath (Resolve-ManagedPath $snapshot $relative) -Destination $p
+            }
+            throw
+        }
+        'disabled'
+    } -Target $Target
+}
+Export-ModuleMember -Function Assert-NoLinks,Resolve-ManagedPath,Convert-InventoryProfile,Test-ComponentManifest,Test-Deployment,Install-Managed,Remove-Managed,Invoke-WithLock

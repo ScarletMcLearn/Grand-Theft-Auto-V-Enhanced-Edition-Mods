@@ -26,4 +26,27 @@ Check 'ledger tampering' { $ledger=Join-Path $state 'deployment.json'; $original
 Check 'changed file detection' { Add-Content -LiteralPath (Join-Path $dest 'test.txt') -Value 'changed'; Expect 'Managed file changed' { Test-Deployment $manifest $dest $state } }
 Check 'exclusive lock' { Invoke-WithLock $state { Expect 'Another operation holds' { Invoke-WithLock $state { } } } }
 Check 'target lock independent of state' { Invoke-WithLock $state { Expect 'Another operation holds' { Invoke-WithLock (Join-Path $root 'Other State') { } -Target $dest } } -Target $dest }
+New-Item -ItemType Directory -Path (Join-Path $src 'RampageFiles') -Force | Out-Null
+Set-Content -LiteralPath (Join-Path $src 'RampageFiles\Settings.json') -Value 'default settings'
+$settingsHash=(Get-FileHash -LiteralPath (Join-Path $src 'RampageFiles\Settings.json')).Hash
+$favoritesDir=Join-Path $src 'RampageFiles\Favourite Vehicles'; New-Item -ItemType Directory -Path $favoritesDir -Force | Out-Null
+Set-Content -LiteralPath (Join-Path $favoritesDir 'VehicleData.json') -Value 'default favorites'
+$favoritesHash=(Get-FileHash -LiteralPath (Join-Path $favoritesDir 'VehicleData.json')).Hash
+$lifecycle=@{schema=1;name='lifecycle';files=@(@{source='test.txt';destination='test.txt';hash=$hash;mutable=$false},@{source='RampageFiles\Settings.json';destination='RampageFiles\Settings.json';hash=$settingsHash;mutable=$true},@{source='RampageFiles\Favourite Vehicles\VehicleData.json';destination='RampageFiles\Favourite Vehicles\VehicleData.json';hash=$favoritesHash;mutable=$false})}
+$target2=Join-Path $root 'Lifecycle Game'; $state2=Join-Path $root 'Lifecycle State'; New-Item -ItemType Directory -Path $target2,$state2 -Force | Out-Null
+Set-Content -LiteralPath (Join-Path $target2 'unrelated.txt') -Value 'keep me'
+Check 'remove production gate' { Expect 'Security gate' { Remove-Managed $lifecycle $src 'G:\Games\Grand Theft Auto V Enhanced' $state2 } }
+Check 'lifecycle install' { if ((Install-Managed $lifecycle $src $target2 $state2) -ne 'enabled') { throw 'install did not enable' } }
+Set-Content -LiteralPath (Join-Path $target2 'RampageFiles\Settings.json') -Value 'custom settings'
+Set-Content -LiteralPath (Join-Path $target2 'RampageFiles\Favourite Vehicles\VehicleData.json') -Value 'custom favorites'
+$data=Join-Path $target2 'RampageFiles\Saved Vehicles'; New-Item -ItemType Directory -Path $data -Force | Out-Null
+Set-Content -LiteralPath (Join-Path $data 'my-car.json') -Value '{"name":"car"}'
+Check 'removal dry run' { if ((Remove-Managed $lifecycle $src $target2 $state2 -WhatIf) -ne 'Would remove managed files.') { throw 'wrong dry-run result' }; if (!(Test-Path -LiteralPath (Join-Path $target2 'test.txt'))) { throw 'dry run removed file' }; if (Test-Path -LiteralPath (Join-Path $state2 'Backups')) { throw 'dry run created backup' } }
+Check 'invalid ledger prevents removal' { $p=Join-Path $state2 'deployment.json'; $saved=Get-Content -LiteralPath $p -Raw; Set-Content -LiteralPath $p -Value '{"files":[]}'; try { Expect 'ledger incomplete' { Remove-Managed $lifecycle $src $target2 $state2 } } finally { Set-Content -LiteralPath $p -Value $saved }; if (!(Test-Path -LiteralPath (Join-Path $target2 'test.txt'))) { throw 'removed on invalid ledger' } }
+Check 'modified immutable prevents removal' { $p=Join-Path $target2 'test.txt'; Add-Content -LiteralPath $p -Value 'changed'; try { Expect 'Managed file changed' { Remove-Managed $lifecycle $src $target2 $state2 } } finally { Copy-Item -LiteralPath (Join-Path $src 'test.txt') -Destination $p -Force } }
+Check 'untrusted executable is rejected' { $p=Join-Path $data 'unexpected.dll'; Set-Content -LiteralPath $p -Value 'not a real dll'; try { Expect 'Unsafe generated data file' { Remove-Managed $lifecycle $src $target2 $state2 } } finally { if (!(Test-Path -LiteralPath $p)) { throw 'unexpected file removed' }; Remove-Item -LiteralPath $p } }
+Check 'removal rejects concurrent operation' { Invoke-WithLock $state2 { Expect 'Another operation holds' { Remove-Managed $lifecycle $src $target2 $state2 } } -Target $target2 }
+Check 'remove preserves data and unrelated files' { if ((Remove-Managed $lifecycle $src $target2 $state2) -ne 'disabled') { throw 'wrong removal result' }; foreach($f in $lifecycle.files) { if (Test-Path -LiteralPath (Join-Path $target2 $f.destination)) { throw 'managed file remains' } }; if ((Get-Content -LiteralPath (Join-Path $target2 'unrelated.txt')) -ne 'keep me') { throw 'unrelated file changed' }; $backup=Get-ChildItem -LiteralPath (Join-Path $state2 'Backups') -Directory | Select-Object -First 1; if (!(Test-Path -LiteralPath (Join-Path $backup.FullName 'RampageFiles\Saved Vehicles\my-car.json'))) { throw 'generated data not backed up' } }
+Check 'repeat removal' { if ((Remove-Managed $lifecycle $src $target2 $state2) -ne 'disabled') { throw 'not idempotent' } }
+Check 'settings restored on reinstall' { if ((Install-Managed $lifecycle $src $target2 $state2) -ne 'enabled') { throw 'reinstall failed' }; if ((Get-Content -LiteralPath (Join-Path $target2 'RampageFiles\Settings.json')) -ne 'custom settings') { throw 'settings lost' }; if ((Get-Content -LiteralPath (Join-Path $target2 'RampageFiles\Favourite Vehicles\VehicleData.json')) -ne 'custom favorites') { throw 'favorites lost' }; if (!(Test-Path -LiteralPath (Join-Path $data 'my-car.json'))) { throw 'generated data lost' } }
 "TOTAL PASS $passed"
