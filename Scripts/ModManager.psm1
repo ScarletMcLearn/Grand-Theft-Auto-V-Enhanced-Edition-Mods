@@ -63,6 +63,14 @@ function Write-NewJournal([string]$StateRoot,$Record) {
     try { $bytes=[Text.Encoding]::UTF8.GetBytes($json); $file.Write($bytes,0,$bytes.Length); $file.Flush($true) } finally { $file.Dispose() }
     Move-Item -LiteralPath $temp -Destination $path
 }
+function Update-Journal([string]$StateRoot,$Record) {
+    $path=Join-Path $StateRoot 'journal.json'; $temp=Join-Path $StateRoot 'journal.next.json'
+    Assert-NoLinks $path; Assert-NoLinks $temp
+    $json=ConvertTo-Json -InputObject $Record -Depth 10
+    $file=[IO.File]::Open($temp,[IO.FileMode]::CreateNew,[IO.FileAccess]::Write,[IO.FileShare]::None)
+    try { $bytes=[Text.Encoding]::UTF8.GetBytes($json); $file.Write($bytes,0,$bytes.Length); $file.Flush($true) } finally { $file.Dispose() }
+    [IO.File]::Move($temp,$path,$true)
+}
 function Convert-InventoryProfile($Inventory,$Profile) {
     if ($Inventory.schema -ne 1 -or $Profile.schema -ne 1 -or !$Profile.name -or $null -eq $Profile.components) { throw 'Invalid inventory or profile schema.' }
     $selected = @($Profile.components)
@@ -153,7 +161,7 @@ function Install-Managed($Manifest,[string]$SourceRoot,[string]$Target,[string]$
             [pscustomobject]@{destination=$f.destination;source=$src;hash=$actualHash}
         })
         $journal=Join-Path $StateRoot 'journal.json'
-        $record=@{schema=1;id=[guid]::NewGuid().ToString('N');operation='install';target=[IO.Path]::GetFullPath($Target);manifest=(Get-ManifestIdentity $Manifest);files=@($plan | ForEach-Object { @{destination=$_.destination;hash=$_.hash} })}
+        $record=@{schema=1;id=[guid]::NewGuid().ToString('N');operation='install';target=[IO.Path]::GetFullPath($Target);manifest=(Get-ManifestIdentity $Manifest);completed=@();files=@($plan | ForEach-Object { @{destination=$_.destination;hash=$_.hash} })}
         Write-NewJournal $StateRoot $record
         $created=[Collections.Generic.List[string]]::new()
         $committed=$false
@@ -165,6 +173,8 @@ function Install-Managed($Manifest,[string]$SourceRoot,[string]$Target,[string]$
                 $created.Add($dst)
                 try { $inputStream = [IO.File]::OpenRead($src); try { $inputStream.CopyTo($out); $out.Flush($true) } finally { $inputStream.Dispose() } } finally { $out.Dispose() }
                 if ((Get-Hash $dst) -ne $f.hash) { throw "Copy verification failed: $dst" }
+                $record.completed+= $f.destination
+                Update-Journal $StateRoot $record
             }
             $ledger=Join-Path $StateRoot 'deployment.json'
             $temporary=Join-Path $StateRoot 'deployment.pending.json'
@@ -261,6 +271,8 @@ function Remove-Managed($Manifest,[string]$SourceRoot,[string]$Target,[string]$S
 }
 function Recover-Managed($Manifest,[string]$SourceRoot,[string]$Target,[string]$StateRoot) {
     Assert-FixturePath $SourceRoot; Assert-FixturePath $Target; Assert-FixturePath $StateRoot
+    $paths=@($SourceRoot,$Target,$StateRoot) | ForEach-Object { [IO.Path]::GetFullPath($_).TrimEnd('\') }
+    for($i=0;$i -lt $paths.Count;$i++){for($k=$i+1;$k -lt $paths.Count;$k++){if($paths[$i] -eq $paths[$k] -or $paths[$i].StartsWith($paths[$k]+'\',[StringComparison]::OrdinalIgnoreCase) -or $paths[$k].StartsWith($paths[$i]+'\',[StringComparison]::OrdinalIgnoreCase)){throw 'Source, target, and state paths must not overlap.'}}}
     Invoke-WithLock $StateRoot {
         $null=Test-ComponentManifest $Manifest $SourceRoot
         $journal=Join-Path $StateRoot 'journal.json'; Assert-NoLinks $journal
@@ -290,6 +302,11 @@ function Recover-Managed($Manifest,[string]$SourceRoot,[string]$Target,[string]$
                 if ($entry[0].hash -notin $trusted) { throw 'Recovery mutable hash is not backed by a verified source.' }
             }
         }
+        if ($j.operation -eq 'install') {
+            if (-not $j.PSObject.Properties['completed']) { throw 'Invalid recovery journal progress.' }
+            $done=[Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
+            foreach($relative in $j.completed) { if (-not $done.Add([string]$relative) -or @($Manifest.files | Where-Object { $_.destination -eq $relative }).Count -ne 1) { throw 'Invalid recovery journal progress.' } }
+        }
         $state=Get-State $StateRoot
         if ($state) {
             if (-not $state.PSObject.Properties['schema'] -or -not $state.PSObject.Properties['files'] -or $state.schema -ne 1 -or @($state.files).Count -ne @($Manifest.files).Count) { throw 'Invalid recovery deployment ledger.' }
@@ -300,6 +317,7 @@ function Recover-Managed($Manifest,[string]$SourceRoot,[string]$Target,[string]$
             $p=Resolve-ManagedPath $Target $f.destination
             $expected=@($j.files | Where-Object { $_.destination -eq $f.destination })[0].hash
             if (Test-Path -LiteralPath $p) {
+                if ($j.operation -eq 'install' -and -not $state -and -not $done.Contains([string]$f.destination)) { throw "Recovery cannot establish file ownership; preserve and inspect: $p" }
                 if (-not (Test-Path -LiteralPath $p -PathType Leaf) -or (Get-Hash $p) -ne $expected) { throw "Recovery conflict; preserve and inspect: $p" }
                 if ($j.operation -eq 'remove' -and -not $state) { throw "Recovery conflict after removal commit: $p" }
             } elseif ($j.operation -eq 'install' -and $state) { throw "Recovery conflict; committed file missing: $p" }
