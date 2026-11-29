@@ -13,19 +13,22 @@
           "source": "Components\\ScriptHookV\\3725.0_1013.20\\bin\\dinput8.dll",
           "destination": "dinput8.dll",
           "sha256": "9FD9E02353B7D39FE07B9667F7EA2697229A7F2D0E7D389EB79EB212B1BB181D",
-          "mutable": false
+          "mutable": false,
+          "classification": "immutable-executable"
         },
         {
           "source": "Components\\ScriptHookV\\3725.0_1013.20\\bin\\ScriptHookV.dll",
           "destination": "ScriptHookV.dll",
           "sha256": "342F60ADC246808C28F3C2AE6C809A3235D127867D8605A4F0908AC3524C63AC",
-          "mutable": false
+          "mutable": false,
+          "classification": "immutable-executable"
         },
         {
           "source": "Components\\ScriptHookV\\3725.0_1013.20\\bin\\xinput1_4.dll",
           "destination": "xinput1_4.dll",
           "sha256": "A1A8BDE409ED75D94A0439C37CF881BC354B13C2F8CD32E4BEF3B10F308F1392",
-          "mutable": false
+          "mutable": false,
+          "classification": "immutable-executable"
         }
       ]
     },
@@ -42,105 +45,135 @@
           "source": "Components\\Rampage\\1.4E\\Rampage_Enhanced_1.0.1013.17\\Rampage.asi",
           "destination": "Rampage.asi",
           "sha256": "9EC397C3F76F23EFEC9CB41D84C93D6E1ED2AAB0000364E62829970B1C6DB112",
-          "mutable": false
+          "mutable": false,
+          "classification": "immutable-executable"
         },
         {
           "source": "Components\\Rampage\\1.4E\\Rampage_Enhanced_1.0.1013.17\\RampageFiles\\Hotkeys.json",
           "destination": "RampageFiles\\Hotkeys.json",
           "sha256": "2F11F3F6CDFE07324A70DA077122D231A2FBC6C2CDB2CB6EE2ED19C911FFE8BD",
-          "mutable": true
+          "mutable": true,
+          "classification": "editable-data"
         },
         {
           "source": "Components\\Rampage\\1.4E\\Rampage_Enhanced_1.0.1013.17\\RampageFiles\\Settings.json",
           "destination": "RampageFiles\\Settings.json",
           "sha256": "8BC88A756F807A205DC3B15C20AC87B05B5CC617E0E670B7A74CEE653A847C29",
-          "mutable": true
+          "mutable": true,
+          "classification": "editable-data"
         },
         {
           "source": "Components\\Rampage\\1.4E\\Rampage_Enhanced_1.0.1013.17\\RampageFiles\\Favourite Vehicles\\VehicleData.json",
           "destination": "RampageFiles\\Favourite Vehicles\\VehicleData.json",
           "sha256": "AFAF8BB92AC2A9E848168E751AB3F53C21944427DE6CB256924BE5920762F4F4",
-          "mutable": true
+          "mutable": true,
+          "classification": "editable-data"
         },
         {
           "source": "Components\\Rampage\\1.4E\\Rampage_Enhanced_1.0.1013.17\\RampageFiles\\IPLS\\ExampleSet.xml",
           "destination": "RampageFiles\\IPLS\\ExampleSet.xml",
           "sha256": "4A354A868E113547EB291D24B1C22979C591FAE7EE848E42D07BE8097882153F",
-          "mutable": false
+          "mutable": true,
+          "classification": "editable-data"
         },
         {
           "source": "Components\\Rampage\\1.4E\\Rampage_Enhanced_1.0.1013.17\\RampageFiles\\Language\\Example.xml",
           "destination": "RampageFiles\\Language\\Example.xml",
           "sha256": "4599785B54FA552A88FFE5B4F36192B3B9AFDC933A7D0D57007561B00375513A",
-          "mutable": false
+          "mutable": true,
+          "classification": "editable-data"
         },
         {
           "source": "Components\\Rampage\\1.4E\\Rampage_Enhanced_1.0.1013.17\\RampageFiles\\Lists\\AddonVehicles.txt",
           "destination": "RampageFiles\\Lists\\AddonVehicles.txt",
           "sha256": "7B2E873524BCE8DE4750233437B63DB780A13497DD87B0071CFB263664D3AA78",
-          "mutable": false
+          "mutable": true,
+          "classification": "editable-data"
         },
         {
           "source": "Components\\Rampage\\1.4E\\Rampage_Enhanced_1.0.1013.17\\RampageFiles\\Lists\\ClothingDb.xml",
           "destination": "RampageFiles\\Lists\\ClothingDb.xml",
           "sha256": "37871A620E8023905329C7404AAE0480923B44B24AEA1A144C6561DF664BE37E",
-          "mutable": false
+          "mutable": true,
+          "classification": "editable-data"
         },
         {
           "source": "Components\\Rampage\\1.4E\\Rampage_Enhanced_1.0.1013.17\\RampageFiles\\Lists\\ClothingPropsDb.xml",
           "destination": "RampageFiles\\Lists\\ClothingPropsDb.xml",
           "sha256": "5F76B93864A6816D9A3587FE2C65CC5B618EC9F4C68E70B52D439B11525D9FD8",
-          "mutable": false
+          "mutable": true,
+          "classification": "editable-data"
         },
         {
           "source": "Components\\Rampage\\1.4E\\Rampage_Enhanced_1.0.1013.17\\RampageFiles\\Lists\\IPLList.xml",
           "destination": "RampageFiles\\Lists\\IPLList.xml",
           "sha256": "D4446B424A37FC7C34BEC231B4ABB36EC8CC9C951C9F442AB50F3E163B63874A",
-          "mutable": false
+          "mutable": true,
+          "classification": "editable-data"
         },
         {
           "source": "Components\\Rampage\\1.4E\\Rampage_Enhanced_1.0.1013.17\\RampageFiles\\Lists\\ObjectList.txt",
           "destination": "RampageFiles\\Lists\\ObjectList.txt",
           "sha256": "8709714BB6A11901BF62ED8E836F200594D84C9BA3DC353FC7F2ABAC61195A9E",
-          "mutable": false
+          "mutable": true,
+          "classification": "editable-data"
         },
         {
           "source": "Components\\Rampage\\1.4E\\Rampage_Enhanced_1.0.1013.17\\RampageFiles\\Lists\\PedAnimList.txt",
           "destination": "RampageFiles\\Lists\\PedAnimList.txt",
           "sha256": "D87832790B106A9E30B55F195A24282D422D90EC113B1181127620B34430223F",
-          "mutable": false
+          "mutable": true,
+          "classification": "editable-data"
         },
         {
           "source": "Components\\Rampage\\1.4E\\Rampage_Enhanced_1.0.1013.17\\RampageFiles\\Lists\\Scenarios.txt",
           "destination": "RampageFiles\\Lists\\Scenarios.txt",
           "sha256": "E3330473D828944EDD39C7C9B7BF141B6E6A0782D166EA4E0FD0185FBF8ACD62",
-          "mutable": false
+          "mutable": true,
+          "classification": "editable-data"
         },
         {
           "source": "Components\\Rampage\\1.4E\\Rampage_Enhanced_1.0.1013.17\\RampageFiles\\Plugins\\fmod.dll",
           "destination": "RampageFiles\\Plugins\\fmod.dll",
           "sha256": "205CF4342EB47EB9B5905242B1A5D17FD51A1621BB011782E67B39804DB24247",
-          "mutable": false
+          "mutable": false,
+          "classification": "immutable-executable"
         },
         {
           "source": "Components\\Rampage\\1.4E\\Rampage_Enhanced_1.0.1013.17\\RampageFiles\\Plugins\\fmodstudio.dll",
           "destination": "RampageFiles\\Plugins\\fmodstudio.dll",
           "sha256": "24C779EC317A83E380918A81C332F46C4B34D6DA8B8111ED9F98FCE6B86B42AC",
-          "mutable": false
+          "mutable": false,
+          "classification": "immutable-executable"
         },
         {
           "source": "Components\\Rampage\\1.4E\\Rampage_Enhanced_1.0.1013.17\\RampageFiles\\Textures\\Animated.ytd",
           "destination": "RampageFiles\\Textures\\Animated.ytd",
           "sha256": "D043E5E9B213504F60975CE322CAA47F8E41FAF4BFD8191B1379FAE9AF7994CE",
-          "mutable": false
+          "mutable": false,
+          "classification": "immutable-resource"
         },
         {
           "source": "Components\\Rampage\\1.4E\\Rampage_Enhanced_1.0.1013.17\\RampageFiles\\Textures\\Textures.ytd",
           "destination": "RampageFiles\\Textures\\Textures.ytd",
           "sha256": "C0F992D008B4B0D147452888570531B6E34924719F1621E6A1D3BD1E47EFCEDF",
-          "mutable": false
+          "mutable": false,
+          "classification": "immutable-resource"
         }
-      ]
+      ],
+      "directories": [
+        "RampageFiles\\Logs",
+        "RampageFiles\\Map Mods\\AutoLoad",
+        "RampageFiles\\Saved Loadouts",
+        "RampageFiles\\Saved Outfits",
+        "RampageFiles\\Saved Teleports",
+        "RampageFiles\\Saved Vehicles",
+        "RampageFiles\\Sounds",
+        "RampageFiles\\Spooner\\INI",
+        "RampageFiles\\Spooner\\JSON",
+        "RampageFiles\\Spooner\\XML"
+      ],
+      "dataPolicy": "Archive directories are created if absent and retained. Recognized text data is backed up; logs, sounds and unrecognized data remain in place."
     },
     {
       "name": "DirectStorageFix",
@@ -155,7 +188,8 @@
           "source": "Components\\DirectStorageFix\\1.2\\DirectStorageFix.asi",
           "destination": "DirectStorageFix.asi",
           "sha256": "7F50B8A9A2E8A376E2ADB7D46BC9483C2754BBBDD964F0918787D4F6F1B76E2C",
-          "mutable": false
+          "mutable": false,
+          "classification": "immutable-executable"
         }
       ]
     }

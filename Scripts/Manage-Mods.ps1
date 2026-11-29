@@ -6,7 +6,8 @@ param(
     [string]$FixtureRoot,
     [string]$BackupPath,
     [int]$BackupChoice=0,
-    [switch]$Replace
+    [switch]$Replace,
+    [switch]$AuthorizeDeployment
 )
 $ErrorActionPreference='Stop'
 $root=Split-Path -Parent $PSScriptRoot
@@ -56,8 +57,16 @@ function Get-GamePreflight([string]$game='G:\Games\Grand Theft Auto V Enhanced')
     if ($version -ne '1.0.1013.20' -or $signature -ne 'Valid' -or $conflicts.Count) { throw 'Game preflight found a version, signature or destination conflict.' }
 }
 if ($Action -eq 'Help') { 'Actions: Status Verify Install Enable Disable Backup Restore BackupGameSaves Recover Uninstall Test Help. Use -FixtureRoot only for isolated test data. Real-game deployment is blocked; real save location is unverified.'; return }
-if ($Action -eq 'Test') { if ($PSCmdlet.ShouldProcess('isolated fixtures','Run shared-engine, integrated, launcher, interruption, synchronization and preflight tests')) { & (Join-Path $PSScriptRoot 'Test-SharedEngine.ps1'); & (Join-Path $PSScriptRoot 'Test-Mods.ps1'); & (Join-Path $PSScriptRoot 'Test-Launchers.ps1'); & (Join-Path $PSScriptRoot 'Test-Interruption.ps1'); & (Join-Path $PSScriptRoot 'Test-Sync.ps1'); & (Join-Path $PSScriptRoot 'Test-Preflight.ps1') }; return }
+if ($Action -eq 'Test') { if ($PSCmdlet.ShouldProcess('isolated fixtures','Run shared-engine, integrated, launcher, interruption, synchronization and preflight tests')) { & (Join-Path $PSScriptRoot 'Test-SharedEngine.ps1'); & (Join-Path $PSScriptRoot 'Test-Mods.ps1'); & (Join-Path $PSScriptRoot 'Test-Launchers.ps1'); & (Join-Path $PSScriptRoot 'Test-Interruption.ps1'); & (Join-Path $PSScriptRoot 'Test-Sync.ps1'); & (Join-Path $PSScriptRoot 'Test-Preflight.ps1'); & (Join-Path $PSScriptRoot 'Test-ManagedRoute.ps1') }; return }
 if (!$FixtureRoot) {
+    $approval=Join-Path $root 'Manifests\DeploymentApproval.json'; Assert-NoLinks $approval
+    $reviewed=$false
+    if (Test-Path -LiteralPath $approval -PathType Leaf) { $record=Get-Content -LiteralPath $approval -Raw | ConvertFrom-Json; $reviewed=($record.approved -is [bool] -and $record.approved) }
+    if ($Action -in @('Status','Verify') -and $reviewed) {
+        Verify-Staged
+        Invoke-ActualGameAction -Action $Action -Profile $Profile
+        return
+    }
     if ($Action -eq 'Status') {
         "Selected profile: $Profile"; 'Active profile: not established for actual game; deployment is BLOCKED.'
         $index=Join-Path $root 'Manifests\Components.json'; Assert-NoLinks $index
@@ -69,8 +78,8 @@ if (!$FixtureRoot) {
         'Runtime compatibility: UNVERIFIED. Disabled managed mods do not establish a clean game.'; return
     }
     if ($Action -eq 'Verify') { Verify-Staged; Get-GamePreflight; return }
-    if ($Action -eq 'BackupGameSaves') { throw 'BLOCKED: GTA V Enhanced save location has not been verified on this machine.' }
-    throw 'BLOCKED: actual game deployment and execution are prohibited pending security review.'
+    Invoke-ActualGameAction -Action $Action -Profile $Profile -BackupPath $BackupPath -BackupChoice $BackupChoice -Replace:$Replace -AuthorizeDeployment:$AuthorizeDeployment -WhatIf:$WhatIfPreference
+    return
 }
 $fixture=[IO.Path]::GetFullPath($FixtureRoot)
 $allowed=[IO.Path]::GetFullPath((Join-Path $root 'Engine Tests')).TrimEnd('\')+'\'

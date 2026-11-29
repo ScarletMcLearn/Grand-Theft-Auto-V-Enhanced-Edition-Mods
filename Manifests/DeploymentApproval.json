@@ -1,0 +1,14 @@
+{
+  "schema": 1,
+  "approved": false,
+  "gameVersion": "1.0.1013.20",
+  "executableSha256": null,
+  "signerThumbprint": null,
+  "inventorySha256": null,
+  "profileSha256": null,
+  "securityEvidence": null,
+  "compatibilityEvidence": null,
+  "componentEvidence": null,
+  "reviewedExistingFiles": [],
+  "notice": "Independent review pending; not a runtime override or acceptance-of-risk switch."
+}
