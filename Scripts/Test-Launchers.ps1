@@ -33,6 +33,27 @@ foreach($case in @(@{file='Enable Mods.cmd';expected='BLOCKED'},@{file='Backup G
     if ($process.ExitCode -eq 0 -or ($out+$err) -notlike "*$($case.expected)*") { throw "Launcher failed gate/report check: $($case.file), exit $($process.ExitCode): $out $err" }
     $count++; "PASS launcher $($case.file): blocked, nonzero exit, space-containing path"
 }
+$manager=Join-Path $operational 'Manage-Mods.ps1'; $managerRoot=Split-Path -Parent $operational
+$fixture=Join-Path (Join-Path $managerRoot 'Engine Tests') ('selection-'+[guid]::NewGuid().ToString('N'))
+$src=Join-Path $fixture 'Source'; $game=Join-Path $fixture 'Game'; $state=Join-Path $fixture 'State'
+New-Item -ItemType Directory -Path $src,$game,$state,(Join-Path $src 'RampageFiles') -Force | Out-Null
+Set-Content -LiteralPath (Join-Path $game 'game-version.txt') -Value '1.0.1013.20'
+Copy-Item -LiteralPath (Join-Path $root 'Profiles\Rampage.json'),(Join-Path $root 'Profiles\Vanilla.json') -Destination $fixture
+$defs=@(@{name='Script Hook V';dependencies=@();file='loader.txt'},@{name='Rampage';dependencies=@('Script Hook V');file='RampageFiles\Settings.json'},@{name='DirectStorageFix';dependencies=@('Script Hook V');file='fix.txt'})
+$components=@(foreach($d in $defs){$p=Join-Path $src $d.file; Set-Content -LiteralPath $p -Value ('original '+$d.file); @{name=$d.name;version='fixture';dependencies=$d.dependencies;files=@(@{source=$d.file;destination=$d.file;sha256=(Get-FileHash -LiteralPath $p).Hash;mutable=($d.name -eq 'Rampage')})}})
+@{schema=1;components=$components} | ConvertTo-Json -Depth 8 | Set-Content -LiteralPath (Join-Path $fixture 'Components.json')
+& $manager -Action Enable -FixtureRoot $fixture | Out-Null
+$backup=& $manager -Action Backup -FixtureRoot $fixture
+$settings=Join-Path $game 'RampageFiles\Settings.json'; Set-Content -LiteralPath $settings -Value 'newer fixture setting'
+New-Item -ItemType Directory -Path (Join-Path (Join-Path $state 'Backups') 'incomplete-fixture') | Out-Null
+$restoreLauncher=Join-Path $run 'GTA V - Restore Mods.cmd'; Copy-Item -LiteralPath (Join-Path $launcherRoot 'Restore Mods.cmd') -Destination $restoreLauncher
+$start=[Diagnostics.ProcessStartInfo]::new(); $start.FileName='cmd.exe'; $start.UseShellExecute=$false; $start.CreateNoWindow=$true; $start.RedirectStandardOutput=$true; $start.RedirectStandardError=$true; $start.RedirectStandardInput=$true
+$start.Arguments='/d /c call "'+$restoreLauncher+'" -FixtureRoot "'+$fixture+'" -Replace'
+$process=[Diagnostics.Process]::Start($start); $process.StandardInput.WriteLine('1'); $process.StandardInput.Close(); $out=$process.StandardOutput.ReadToEnd(); $err=$process.StandardError.ReadToEnd(); $process.WaitForExit()
+if ($process.ExitCode -ne 0 -or ($out+$err) -notlike "*$backup*" -or ($out+$err) -like '*incomplete-fixture*' -or (Get-Content -LiteralPath $settings) -ne 'original RampageFiles\Settings.json') { throw "Restore launcher selection failed: $out $err" }
+$preserved=@(Get-ChildItem -LiteralPath (Join-Path $state 'Backups') -Directory | Where-Object { $p=Join-Path $_.FullName 'RampageFiles\Settings.json'; (Test-Path -LiteralPath $p) -and (Get-Content -LiteralPath $p) -eq 'newer fixture setting' })
+if (-not $preserved.Count) { throw 'Restore launcher did not preserve current settings.' }
+$count++; 'PASS launcher selects verified backup and preserves replaced fixture settings'
 Set-Content -LiteralPath (Join-Path $operational 'Test-SharedEngine.ps1') -Value "throw 'intentional suite failure'"
 $start=[Diagnostics.ProcessStartInfo]::new(); $start.FileName='pwsh.exe'; $start.UseShellExecute=$false; $start.CreateNoWindow=$true; $start.RedirectStandardOutput=$true; $start.RedirectStandardError=$true
 $start.ArgumentList.Add('-NoProfile'); $start.ArgumentList.Add('-File'); $start.ArgumentList.Add((Join-Path $operational 'Manage-Mods.ps1')); $start.ArgumentList.Add('-Action'); $start.ArgumentList.Add('Test')

@@ -5,6 +5,7 @@ param(
     [ValidateSet('Rampage','Vanilla')][string]$Profile='Rampage',
     [string]$FixtureRoot,
     [string]$BackupPath,
+    [int]$BackupChoice=0,
     [switch]$Replace
 )
 $ErrorActionPreference='Stop'
@@ -30,7 +31,7 @@ function Verify-Staged {
     'Local hashes establish consistency, not authenticity.'
 }
 if ($Action -eq 'Help') { 'Actions: Status Verify Install Enable Disable Backup Restore BackupGameSaves Recover Uninstall Test Help. Use -FixtureRoot only for isolated test data. Real-game deployment is blocked; real save location is unverified.'; return }
-if ($Action -eq 'Test') { if ($PSCmdlet.ShouldProcess('isolated fixtures','Run shared-engine, integrated, launcher and interruption tests')) { & (Join-Path $PSScriptRoot 'Test-SharedEngine.ps1'); & (Join-Path $PSScriptRoot 'Test-Mods.ps1'); & (Join-Path $PSScriptRoot 'Test-Launchers.ps1'); & (Join-Path $PSScriptRoot 'Test-Interruption.ps1') }; return }
+if ($Action -eq 'Test') { if ($PSCmdlet.ShouldProcess('isolated fixtures','Run shared-engine, integrated, launcher, interruption and synchronization tests')) { & (Join-Path $PSScriptRoot 'Test-SharedEngine.ps1'); & (Join-Path $PSScriptRoot 'Test-Mods.ps1'); & (Join-Path $PSScriptRoot 'Test-Launchers.ps1'); & (Join-Path $PSScriptRoot 'Test-Interruption.ps1'); & (Join-Path $PSScriptRoot 'Test-Sync.ps1') }; return }
 if (!$FixtureRoot) {
     if ($Action -eq 'Status') {
         "Selected profile: $Profile"; 'Active profile: not established for actual game; deployment is BLOCKED.'
@@ -78,7 +79,17 @@ switch ($Action) {
     }
     { $_ -in 'Disable','Uninstall' } { if ($PSCmdlet.ShouldProcess($target,'Disable isolated managed components')) { Remove-Managed $manifest $source $target $state } }
     'Backup' { if ($PSCmdlet.ShouldProcess($target,'Back up isolated managed components')) { Backup-Managed $manifest $source $target $state } }
-    'Restore' { if ($PSCmdlet.ShouldProcess($target,'Restore isolated configuration data')) { Restore-Managed $manifest $source $target $state -BackupPath $BackupPath -Replace:$Replace } }
+    'Restore' {
+        if (-not $BackupPath) {
+            $available=Get-ManagedBackupStatus $manifest $target $state
+            if (-not $available.ValidCount) { throw 'No verified backups are available.' }
+            for($i=0;$i -lt $available.ValidCount;$i++){ Write-Host ("{0}. {1}" -f ($i+1),$available.ValidPaths[$i]) }
+            if (-not $BackupChoice) { $answer=Read-Host 'Select a verified backup by number'; if (-not [int]::TryParse($answer,[ref]$BackupChoice)) { throw 'Invalid backup selection.' } }
+            if ($BackupChoice -lt 1 -or $BackupChoice -gt $available.ValidCount) { throw 'Invalid backup selection.' }
+            $BackupPath=$available.ValidPaths[$BackupChoice-1]
+        }
+        if ($PSCmdlet.ShouldProcess($target,'Restore isolated configuration data')) { Restore-Managed $manifest $source $target $state -BackupPath $BackupPath -Replace:$Replace }
+    }
     'BackupGameSaves' { if ($PSCmdlet.ShouldProcess((Join-Path $fixture 'Save Fixtures'),'Back up isolated fixture saves')) { Backup-FixtureSaves (Join-Path $fixture 'Save Fixtures') $state } }
     'Recover' { if ($PSCmdlet.ShouldProcess($target,'Recover isolated transaction')) { Recover-Managed $manifest $source $target $state } }
     default { throw "Unsupported action: $Action" }

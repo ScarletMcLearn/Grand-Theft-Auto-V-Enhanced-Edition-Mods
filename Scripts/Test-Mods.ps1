@@ -52,6 +52,7 @@ Check 'restore preserves current data' {
     $found=@(Get-ChildItem -LiteralPath (Join-Path $state 'Backups') -Directory | Where-Object { $p=Join-Path $_.FullName 'RampageFiles\Settings.json'; (Test-Path -LiteralPath $p) -and (Get-Content -LiteralPath $p) -eq 'newer settings' })
     if (!$found.Count) { throw 'current settings were not backed up' }
 }
+Check 'verified backup selection' { $settings=Join-Path $game 'RampageFiles\Settings.json'; Set-Content -LiteralPath $settings -Value 'selection test'; & $cli -Action Restore -FixtureRoot $fixture -BackupChoice 2 -Replace | Out-Null; if ((Get-Content -LiteralPath $settings) -ne 'custom settings') { throw 'selected backup not restored' }; Expect 'Invalid backup selection' { & $cli -Action Restore -FixtureRoot $fixture -BackupChoice 999 } }
 Check 'verified temporary copy protects existing file' {
     Import-Module (Join-Path $PSScriptRoot 'ModManager.psm1') -Force -DisableNameChecking
     $destination=Join-Path $fixture 'copy-test.txt'; Set-Content -LiteralPath $destination -Value 'original'

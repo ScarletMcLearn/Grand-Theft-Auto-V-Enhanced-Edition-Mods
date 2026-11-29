@@ -295,7 +295,7 @@ function Get-ManagedBackupStatus($Manifest,[string]$Target,[string]$StateRoot) {
     foreach($dir in @(Get-ChildItem -LiteralPath $base -Directory -ErrorAction SilentlyContinue | Sort-Object Name -Descending)) {
         try { if (Test-CompleteBackup $dir.FullName $Manifest $Target) { $valid.Add($dir.FullName) } else { $invalid.Add($dir.FullName) } } catch { $invalid.Add($dir.FullName) }
     }
-    [pscustomobject]@{ValidCount=$valid.Count;InvalidCount=$invalid.Count;Latest=if($valid.Count){$valid[0]}else{$null}}
+    [pscustomobject]@{ValidCount=$valid.Count;InvalidCount=$invalid.Count;Latest=if($valid.Count){$valid[0]}else{$null};ValidPaths=@($valid)}
 }
 function Restore-Managed($Manifest,[string]$SourceRoot,[string]$Target,[string]$StateRoot,[string]$BackupPath,[switch]$Replace,[switch]$WhatIf) {
     Assert-FixturePath $SourceRoot; Assert-FixturePath $Target; Assert-FixturePath $StateRoot
@@ -402,7 +402,7 @@ function Recover-Managed($Manifest,[string]$SourceRoot,[string]$Target,[string]$
         $null=Test-ComponentManifest $Manifest $SourceRoot
         foreach ($name in @('journal.pending.json','journal.next.json','deployment.pending.json')) {
             $artifact=Join-Path $StateRoot $name; Assert-NoLinks $artifact
-            if (Get-Item -LiteralPath $artifact -Force -ErrorAction SilentlyContinue) { throw "Ambiguous temporary transaction artifact; preserve for manual inspection: $artifact" }
+            if (Get-Item -LiteralPath $artifact -Force -ErrorAction SilentlyContinue) { throw "Ambiguous temporary transaction artifact; preserve for manual inspection: $artifact. Copy the state and target to a separate backup, then compare journal, ledger, file hashes and completed backups before any manual changes." }
         }
         $journal=Join-Path $StateRoot 'journal.json'; Assert-NoLinks $journal
         if (-not (Test-Path -LiteralPath $journal -PathType Leaf)) {
@@ -416,7 +416,8 @@ function Recover-Managed($Manifest,[string]$SourceRoot,[string]$Target,[string]$
             if ($j.backup -notmatch '^\d{8}-\d{6}-\d{3}-[0-9a-f]{32}$') { throw 'Invalid recovery backup name.' }
             $restoreBackup=Resolve-ManagedPath (Join-Path $StateRoot 'Backups') $j.backup
             if (-not (Test-CompleteBackup $restoreBackup $Manifest $Target)) { throw 'Recovery backup incomplete.' }
-            throw "Interrupted restore requires manual inspection. Preserve journal: $journal ; backup: $restoreBackup ; target: $Target"
+            $temporary=@(Get-ChildItem -LiteralPath $Target -Recurse -File -Force -Filter ('.modmanager-'+$j.id+'-*.tmp') -ErrorAction Stop | ForEach-Object { Assert-NoLinks $_.FullName; $_.FullName })
+            throw "Interrupted restore requires manual inspection. Preserve journal: $journal ; backup: $restoreBackup ; target: $Target ; transaction temporary files: $($temporary -join ', '). Copy these paths before comparing hashes; do not overwrite or delete unresolved files."
         }
         $snapshot=$null; $backupRecord=$null
         if ($j.operation -eq 'remove') {
