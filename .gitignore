@@ -1,0 +1,19 @@
+# Local game/mod binaries, user data, and generated test output
+Engine Tests/
+Test Runs/
+Simulation/
+Components/
+Archives/
+Backups/
+Configurations/
+Logs/
+Quarantine/
+*.dll
+*.asi
+*.zip
+*.log
+*.rpf
+*.sav
+*.bak
+.env
+.env.*

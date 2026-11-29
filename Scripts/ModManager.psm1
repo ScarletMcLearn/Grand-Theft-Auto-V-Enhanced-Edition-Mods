@@ -104,6 +104,7 @@ function Install-Managed($Manifest,[string]$SourceRoot,[string]$Target,[string]$
         $journal=Join-Path $StateRoot 'journal.json'
         @{operation='install';files=@($Manifest.files | ForEach-Object { @{destination=$_.destination;hash=$_.hash} })} | ConvertTo-Json -Depth 8 | Set-Content -LiteralPath $journal -Encoding UTF8
         $created=[Collections.Generic.List[string]]::new()
+        $committed=$false
         try {
             foreach ($f in $Manifest.files) {
                 $src=Resolve-ManagedPath $SourceRoot $f.source; $dst=Resolve-ManagedPath $Target $f.destination
@@ -113,10 +114,19 @@ function Install-Managed($Manifest,[string]$SourceRoot,[string]$Target,[string]$
                 try { $inputStream = [IO.File]::OpenRead($src); try { $inputStream.CopyTo($out); $out.Flush($true) } finally { $inputStream.Dispose() } } finally { $out.Dispose() }
                 if ((Get-Hash $dst) -ne $f.hash) { throw "Copy verification failed: $dst" }
             }
-            @{schema=1;files=@($Manifest.files | ForEach-Object { @{destination=$_.destination;hash=$_.hash} })} | ConvertTo-Json -Depth 8 | Set-Content -LiteralPath (Join-Path $StateRoot 'deployment.json') -Encoding UTF8
+            $ledger=Join-Path $StateRoot 'deployment.json'
+            $temporary=Join-Path $StateRoot 'deployment.pending.json'
+            @{schema=1;files=@($Manifest.files | ForEach-Object { @{destination=$_.destination;hash=$_.hash} })} | ConvertTo-Json -Depth 8 | Set-Content -LiteralPath $temporary -Encoding UTF8
+            Move-Item -LiteralPath $temporary -Destination $ledger
+            $committed=$true
             Remove-Item -LiteralPath $journal
         } catch {
-            foreach ($p in $created) { if (Test-Path -LiteralPath $p) { Remove-Item -LiteralPath $p -Force } }
+            if (-not $committed) {
+                foreach ($p in $created) { if (Test-Path -LiteralPath $p) { Remove-Item -LiteralPath $p -Force } }
+                $pending=Join-Path $StateRoot 'deployment.pending.json'
+                if (Test-Path -LiteralPath $pending) { Remove-Item -LiteralPath $pending -Force }
+                if (Test-Path -LiteralPath $journal) { Remove-Item -LiteralPath $journal -Force }
+            }
             throw
         }
         'enabled'
